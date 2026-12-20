@@ -2765,3 +2765,470 @@ footer.full .seek {
   flex: 1;
   min-width: 0;
 }
+
+
+/* ---------- YouTube Music 1:1 Visual Parity Pass ---------- */
+.ytm-save-white {
+  background: #ffffff;
+  color: #030303;
+  border-color: #ffffff;
+  font-weight: 500;
+}
+
+.ytm-save-white:hover:not(:disabled) {
+  background: #e5e5e5;
+  color: #030303;
+}
+
+.ytm-autoplay-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 4px 12px;
+  border-bottom: 1px solid var(--ytm-hairline);
+  margin-bottom: 6px;
+}
+
+.ytm-automix-section {
+  border-top: 0;
+  margin-top: 10px;
+  padding-top: 10px;
+}
+
+.ytm-automix-status {
+  color: var(--ytm-muted);
+  font-size: 14px;
+  font-weight: 400;
+}
+
+/* Search 2-column Top Result panel matching music.youtube.com */
+.ytm-top-result-grid {
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: radial-gradient(
+      circle at 12% 30%,
+      rgba(145, 92, 54, 0.24),
+      rgba(22, 22, 22, 0.96) 55%
+    ),
+    #141414;
+}
+
+.ytm-top-result-grid .ytm-top-result {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  position: relative;
+  padding: 22px 24px;
+}
+
+.ytm-top-result-grid .ytm-top-result img {
+  width: 112px;
+  height: 112px;
+  border-radius: 6px;
+}
+
+.ytm-top-result-grid .ytm-top-result-body h3 {
+  font-size: 24px;
+  line-height: 1.2;
+}
+
+.ytm-top-more-corner {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+}
+
+@media (min-width: 951px) {
+  .ytm-top-result-grid.split {
+    display: grid;
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+  }
+
+  .ytm-top-more-col {
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    background: rgba(0, 0, 0, 0.16);
+  }
+}
+
+.ytm-top-more-col {
+  padding: 14px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+@media (min-width: 951px) {
+  .ytm-top-more-col {
+    border-top: 0;
+  }
+}
+
+.ytm-more-label {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.6px;
+  color: var(--ytm-muted);
+  margin-bottom: 2px;
+}
+
+.ytm-top-mini-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  text-align: left;
+  justify-content: flex-start;
+}
+
+.ytm-top-mini-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.ytm-top-mini-btn img {
+  width: 44px;
+  height: 44px;
+  border-radius: 4px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.ytm-top-mini-btn span {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ytm-top-mini-btn strong {
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ytm-top-mini-btn small {
+  color: var(--ytm-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Playlist Detail — borderless ambient YT Music hero & tracklist */
+.ytm-back-all-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--ytm-muted);
+  padding: 4px 10px;
+  border-radius: 9999px;
+}
+
+.ytm-back-all-link:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+}
+
+.ytm-back-all-link svg {
+  width: 15px;
+  height: 15px;
+}
+
+@media (min-width: 951px) {
+  main.ytm-pl-view .ytm-pl-detail-head {
+    background: transparent;
+    border: 0;
+    padding: 8px 6px 18px;
+  }
+
+  main.ytm-pl-view .ytm-pl-hero-art {
+    width: 240px;
+    height: 240px;
+    border-radius: 6px;
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55);
+  }
+
+  main.ytm-pl-view .ytm-pl-hero-meta h2 {
+    font-size: 30px;
+    font-weight: 700;
+  }
+
+  main.ytm-pl-view .ytm-pl-play-circle {
+    width: 64px;
+    height: 64px;
+  }
+
+  main.ytm-pl-view .ytm-track-list .row {
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 8px 6px;
+  }
+
+  main.ytm-pl-view .ytm-track-list .row:hover,
+  main.ytm-pl-view .ytm-track-list .row-active {
+    background: rgba(255, 255, 255, 0.06);
+  }
+}
+
+/* Bare white Play/Pause icon & #212121 bar matching YT Music */
+footer {
+  background: #212121;
+}
+
+.controls .circle {
+  background: transparent;
+  width: 40px;
+  height: 40px;
+}
+
+.controls .circle svg {
+  width: 26px;
+  height: 26px;
+}
+
+
+/* ---------- YouTube Music Desktop Scale Parity (min-width: 951px) ---------- */
+@media (min-width: 951px) {
+  /* Larger section headings matching "Your daily discover" / "Heard in Shorts" */
+  .ytm-shelf-head h2 {
+    font-size: 32px;
+    font-weight: 700;
+    letter-spacing: -0.5px;
+  }
+
+  /* Larger sidebar navigation matching YouTube Music */
+  aside:not(.collapsed) nav button {
+    height: 48px;
+    font-size: 16px;
+    gap: 18px;
+    padding: 0 14px;
+  }
+
+  aside:not(.collapsed) nav button svg {
+    width: 22px;
+    height: 22px;
+  }
+
+  .ytm-new-pl-btn {
+    height: 42px;
+    font-size: 15px;
+  }
+
+  /* Larger topbar search box and mood chips */
+  .ytm-search-box {
+    height: 44px;
+  }
+
+  .ytm-search-box input {
+    font-size: 15px;
+  }
+
+  .ytm-chip {
+    height: 36px;
+    padding: 0 14px;
+    font-size: 14px;
+  }
+
+  /* Larger Speed dial & Mixes for you cards */
+  .ytm-dial-title {
+    font-size: 15px;
+  }
+
+  .ytm-shelf-cards {
+    grid-auto-columns: minmax(188px, 210px);
+    gap: 20px;
+  }
+
+  .ytm-mix-card strong {
+    font-size: 16px;
+  }
+
+  .ytm-mix-card small {
+    font-size: 14px;
+    line-height: 1.35;
+  }
+
+  /* Larger Quick picks & tracklist rows matching "Heard in Shorts" */
+  .ytm-home-grid .row,
+  .ytm-track-list .row {
+    min-height: 60px;
+    padding: 6px 8px;
+  }
+
+  .thumb-wrap,
+  .thumb-wrap img {
+    width: 48px;
+    height: 48px;
+    border-radius: 4px;
+  }
+
+  .song > span:not(.thumb-wrap) {
+    font-size: 16px;
+    gap: 3px;
+  }
+
+  .song small {
+    font-size: 14px;
+  }
+
+  .dur {
+    font-size: 14px;
+  }
+
+  /* Larger bottom player bar elements matching YouTube Music */
+  .controls button svg {
+    width: 22px;
+    height: 22px;
+  }
+
+  .controls .circle {
+    width: 44px;
+    height: 44px;
+  }
+
+  .controls .circle svg {
+    width: 30px;
+    height: 30px;
+  }
+
+  .ytm-bar-clock {
+    font-size: 13px;
+  }
+
+  footer .song img {
+    width: 46px;
+    height: 46px;
+  }
+
+  footer .song > span {
+    font-size: 16px;
+  }
+
+  footer .song small {
+    font-size: 14px;
+  }
+
+  .ytm-bar-feedback button,
+  .tools button {
+    width: 38px;
+    height: 38px;
+  }
+
+  .ytm-bar-feedback svg,
+  .tools svg {
+    width: 20px;
+    height: 20px;
+  }
+}
+
+
+/* ---------- Shelf Carousel Arrows & Liquid-Glass Floating Toast ---------- */
+.ytm-carousel-arrows {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ytm-carousel-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: transparent;
+  color: #ffffff;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+
+.ytm-carousel-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.35);
+}
+
+.ytm-carousel-btn:disabled {
+  opacity: 0.32;
+  cursor: default;
+}
+
+.ytm-carousel-btn svg {
+  width: 18px;
+  height: 18px;
+}
+
+.ytm-toast {
+  position: fixed;
+  right: 24px;
+  bottom: 92px;
+  z-index: 80;
+  max-width: min(420px, calc(100vw - 32px));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px 12px 18px;
+  border-radius: 14px;
+  background: rgba(26, 26, 32, 0.52);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  backdrop-filter: blur(22px) saturate(165%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow:
+    0 14px 40px rgba(0, 0, 0, 0.48),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.35;
+  cursor: pointer;
+  animation: ytmToastIn 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ytm-toast button {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  color: rgba(255, 255, 255, 0.78);
+  flex-shrink: 0;
+}
+
+.ytm-toast button:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.ytm-toast svg {
+  width: 16px;
+  height: 16px;
+}
+
+@keyframes ytmToastIn {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (max-width: 680px) {
+  .ytm-toast {
+    left: 16px;
+    right: 16px;
+    bottom: 78px;
+    max-width: none;
+  }
+}

@@ -36,8 +36,10 @@ try {
     null,
     { timeout: 5000 },
   );
-  await p.getByTitle("Queue", { exact: true }).click();
-  await expect(p.locator(".row")).toHaveCount(1);
+  await p.getByRole("button", { name: "Expand player" }).click();
+  await expect(p.locator(".full")).toBeVisible();
+  await expect(p.locator("#contents .queue-drag-row")).toHaveCount(1);
+  await p.getByRole("button", { name: "Minimize player" }).click();
   await p.setViewportSize({ width: 375, height: 750 });
   await p.locator("footer .song").click();
   await expect(p.locator(".full")).toBeVisible();

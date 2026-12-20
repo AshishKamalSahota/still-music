@@ -25,21 +25,49 @@ export function adapter(
       const hit = recent.get(id);
       if (hit && hit.until <= Date.now()) {
         recent.delete(id);
-      } else if (hit && range?.startsWith("bytes=0-")) {
-        const end = Number(range.slice(8) || Infinity);
-        const length = Math.min(end + 1, hit.bytes.byteLength);
-        return new Response(hit.bytes.slice(0, length), {
-          status: 206,
-          headers: {
-            "Content-Type": hit.type,
-            "Content-Length": String(length),
-            "Accept-Ranges": "bytes",
-            "Content-Range": `bytes 0-${length - 1}/${hit.bytes.byteLength}`,
-            "Cache-Control": "private, no-store",
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "default-src 'none'; sandbox",
-          },
-        });
+      } else if (hit) {
+        const total = hit.bytes.byteLength;
+        if (!range) {
+          return new Response(hit.bytes.slice(0), {
+            status: 200,
+            headers: {
+              "Content-Type": hit.type,
+              "Content-Length": String(total),
+              "Accept-Ranges": "bytes",
+              "Cache-Control": "private, no-store",
+              "X-Content-Type-Options": "nosniff",
+              "Content-Security-Policy": "default-src 'none'; sandbox",
+            },
+          });
+        }
+        const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+        if (m) {
+          let start = m[1] ? Number(m[1]) : 0;
+          let end = m[2] ? Number(m[2]) : total - 1;
+          if (!m[1] && m[2]) {
+            // Suffix range: bytes=-N
+            const suffix = Number(m[2]);
+            start = Math.max(0, total - suffix);
+            end = total - 1;
+          }
+          if (start >= 0 && start < total && end >= start) {
+            end = Math.min(end, total - 1);
+            const slice = hit.bytes.slice(start, end + 1);
+            return new Response(slice, {
+              status: 206,
+              headers: {
+                "Content-Type": hit.type,
+                "Content-Length": String(slice.byteLength),
+                "Accept-Ranges": "bytes",
+                "Content-Range": `bytes ${start}-${end}/${total}`,
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+              },
+            });
+          }
+          return new Response(null, { status: 416 });
+        }
       }
       const { token } = await authorize();
       if (!token) throw Error("No access token");
@@ -65,22 +93,30 @@ export function adapter(
       for (const key of ["content-type", "content-length", "content-range"])
         if (r.headers.has(key)) headers.set(key, r.headers.get(key)!);
       const size = Number(headers.get("content-length"));
-      if (
+      const contentRange = headers.get("content-range");
+      const isComplete =
         size > 0 &&
         size <= 12 * 1024 * 1024 &&
-        headers.get("content-range") === `bytes 0-${size - 1}/${size}`
-      ) {
-        const bytes = await r.arrayBuffer();
-        if (bytes.byteLength === size) {
-          recent.delete(id);
-          if (recent.size >= 8) recent.delete(recent.keys().next().value!);
-          recent.set(id, {
-            bytes,
-            type: headers.get("content-type") || "application/octet-stream",
-            until: Date.now() + 300000,
-          });
-        }
-        return new Response(bytes, { status: r.status, headers });
+        (!contentRange || contentRange === `bytes 0-${size - 1}/${size}`);
+      if (isComplete && r.body) {
+        // Stream to the browser immediately while filling the server cache in parallel.
+        const [clientStream, cacheStream] = r.body.tee();
+        const type = headers.get("content-type") || "application/octet-stream";
+        void new Response(cacheStream)
+          .arrayBuffer()
+          .then((bytes) => {
+            if (bytes.byteLength === size) {
+              recent.delete(id);
+              if (recent.size >= 8) recent.delete(recent.keys().next().value!);
+              recent.set(id, {
+                bytes,
+                type,
+                until: Date.now() + 300000,
+              });
+            }
+          })
+          .catch(() => {});
+        return new Response(clientStream, { status: r.status, headers });
       }
       return new Response(r.body, { status: r.status, headers });
     },

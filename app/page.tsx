@@ -40,6 +40,7 @@ import {
   Loader2,
   FolderOpen,
   Menu,
+  ChevronLeft,
   ChevronRight,
   ChevronUp,
   ChevronDown,
@@ -305,7 +306,7 @@ export default function App() {
     [syncing, setSyncing] = useState(false),
     [full, F] = useState(false),
     [menu, N] = useState(false),
-    [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+    [sidebarCollapsed, setSidebarCollapsed] = useState(true);
   const [time, H] = useState(0),
     [duration, U] = useState(0),
     [external, E] = useState<Track[]>([]),
@@ -316,6 +317,7 @@ export default function App() {
     [queueChip, setQueueChip] = useState("All"),
     [playerTab, setPlayerTab] = useState<"upnext" | "related">("upnext"),
     [searchTab, setSearchTab] = useState<"library" | "musicbrainz">("library"),
+    [quickPicksPage, setQuickPicksPage] = useState(0),
     [prefs, setPrefs] = useState({
       likes: [] as string[],
       dislikes: [] as string[],
@@ -329,6 +331,7 @@ export default function App() {
   const audio = useRef<HTMLAudioElement>(null),
     input = useRef<HTMLInputElement>(null),
     searchInputRef = useRef<HTMLInputElement>(null),
+    mixesShelfRef = useRef<HTMLDivElement>(null),
     resume = useRef(false),
     pendingSeek = useRef<number | null>(null),
     restoredPos = useRef(0),
@@ -940,14 +943,9 @@ export default function App() {
         const cached = getCachedAudio(id);
         if (cached) {
           url = URL.createObjectURL(cached);
-        } else {
-          const blob = await fetchTrackBlob(id, ac.signal).catch(() => null);
-          if (stopped) return;
-          if (blob) {
-            setCachedAudio(id, blob, id);
-            url = URL.createObjectURL(blob);
-          }
         }
+        // Uncached tracks stream straight from /api?audio= so playback starts
+        // on the first bytes instead of waiting for the full file download.
       }
       if (stopped) return;
       a.src = url || "/api?audio=" + encodeURIComponent(id);
@@ -1227,32 +1225,49 @@ export default function App() {
           (prefs.counts[x.id] || 0) > 0 ||
           s.history.includes(x.id),
       );
+      const hasPopular = diversified.some(
+        (x) => (prefs.counts[x.id] || 0) > 0 || prefs.likes.includes(x.id),
+      );
       const chips = ["All"];
-      if (hasDiscover) chips.push("Discover");
       if (hasFamiliar) chips.push("Familiar");
+      if (hasPopular) chips.push("Popular");
+      if (hasDiscover) chips.push("Discover");
+      if (hasDiscover) chips.push("Deep cuts");
       for (const g of topGenres) {
         if (!chips.includes(g)) chips.push(g);
       }
 
       const filtered =
-        queueChip === "Discover"
+        queueChip === "Discover" || queueChip === "Deep cuts"
           ? diversified.filter(
               (x) => !s.history.includes(x.id) && !(prefs.counts[x.id] > 0),
             )
-          : queueChip === "Familiar"
-            ? diversified.filter(
-                (x) =>
-                  prefs.likes.includes(x.id) ||
-                  (prefs.counts[x.id] || 0) > 0 ||
-                  s.history.includes(x.id),
-              )
-            : queueChip !== "All"
+          : queueChip === "Popular"
+            ? [...diversified]
+                .filter(
+                  (x) =>
+                    (prefs.counts[x.id] || 0) > 0 || prefs.likes.includes(x.id),
+                )
+                .sort(
+                  (a, b) =>
+                    (prefs.counts[b.id] || 0) - (prefs.counts[a.id] || 0) ||
+                    Number(prefs.likes.includes(b.id)) -
+                      Number(prefs.likes.includes(a.id)),
+                )
+            : queueChip === "Familiar"
               ? diversified.filter(
                   (x) =>
-                    (x.genre || "").trim().toLowerCase() ===
-                    queueChip.toLowerCase(),
+                    prefs.likes.includes(x.id) ||
+                    (prefs.counts[x.id] || 0) > 0 ||
+                    s.history.includes(x.id),
                 )
-              : diversified;
+              : queueChip !== "All"
+                ? diversified.filter(
+                    (x) =>
+                      (x.genre || "").trim().toLowerCase() ===
+                      queueChip.toLowerCase(),
+                  )
+                : diversified;
 
       const finalAutomix = (filtered.length ? filtered : diversified).slice(
         0,
@@ -2178,8 +2193,32 @@ export default function App() {
   );
 
   let prevGroup = "";
-  const homeRowsCap = rows.length <= 6 ? rows.length : 12;
-  const visibleRows = rows.slice(0, page === 0 ? homeRowsCap : limit);
+  const quickPicksPageSize = 12;
+  const quickPicksTotalPages = Math.max(
+    1,
+    Math.ceil(rows.length / quickPicksPageSize),
+  );
+  const activeQuickPicksPage = Math.min(
+    quickPicksPage,
+    quickPicksTotalPages - 1,
+  );
+  const visibleRows =
+    page === 0
+      ? rows.slice(
+          activeQuickPicksPage * quickPicksPageSize,
+          (activeQuickPicksPage + 1) * quickPicksPageSize,
+        )
+      : rows.slice(0, limit);
+
+  useEffect(() => {
+    setQuickPicksPage(0);
+  }, [chip]);
+
+  useEffect(() => {
+    if (!msg) return;
+    const timer = setTimeout(() => M(""), 5000);
+    return () => clearTimeout(timer);
+  }, [msg]);
 
   function recommend() {
     const recent = resolve(s.history.slice(0, 40)),
@@ -2297,27 +2336,24 @@ export default function App() {
       <div className="ytm-automix-section">
         <div className="ytm-automix-divider">
           <div className="ytm-automix-copy">
-            <span className="ytm-automix-label">
+            <span className="ytm-automix-label ytm-automix-status">
               {s.auto ? "Auto-play is on" : "Auto-play is off"}
             </span>
-            <small className="ytm-automix-sub">
-              {s.auto
-                ? "Add similar content to the end of the queue"
-                : "Turn on to preview upcoming similar tracks"}
-            </small>
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={s.auto}
-            aria-label="Toggle Auto-play"
-            className={"ytm-switch " + (s.auto ? "on" : "")}
-            onClick={() => patch({ auto: !s.auto })}
-          >
-            <span className="ytm-switch-track">
-              <span className="ytm-switch-thumb" />
-            </span>
-          </button>
+          {!isFullView && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={s.auto}
+              aria-label="Toggle Auto-play"
+              className={"ytm-switch " + (s.auto ? "on" : "")}
+              onClick={() => patch({ auto: !s.auto })}
+            >
+              <span className="ytm-switch-track">
+                <span className="ytm-switch-thumb" />
+              </span>
+            </button>
+          )}
         </div>
 
         {s.auto && (
@@ -2959,18 +2995,43 @@ export default function App() {
                     <button className="ytm-link-btn" onClick={() => go(2)}>
                       View library <ChevronRight />
                     </button>
+                    {rows.length > quickPicksPageSize && (
+                      <div className="ytm-carousel-arrows">
+                        <button
+                          type="button"
+                          className="ytm-carousel-btn"
+                          title="Previous quick picks"
+                          aria-label="Previous quick picks"
+                          disabled={activeQuickPicksPage === 0}
+                          onClick={() =>
+                            setQuickPicksPage((p) => Math.max(0, p - 1))
+                          }
+                        >
+                          <ChevronLeft />
+                        </button>
+                        <button
+                          type="button"
+                          className="ytm-carousel-btn"
+                          title="Next quick picks"
+                          aria-label="Next quick picks"
+                          disabled={
+                            activeQuickPicksPage >= quickPicksTotalPages - 1
+                          }
+                          onClick={() =>
+                            setQuickPicksPage((p) =>
+                              Math.min(quickPicksTotalPages - 1, p + 1),
+                            )
+                          }
+                        >
+                          <ChevronRight />
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
               </>
             )}
           </>
-        )}
-
-        {msg && (
-          <p role="alert" title="Dismiss" onClick={() => M("")}>
-            <span>{msg}</span>
-            <X />
-          </p>
         )}
 
         {page === 1 && (
@@ -3031,61 +3092,105 @@ export default function App() {
                 {searchTab === "library" && matches.length > 0 && (
                   <div className="ytm-top-result-wrap">
                     <span className="ytm-section-kicker">Top result</span>
-                    <div className="ytm-top-result">
-                      <img
-                        src={cover(matches[0])}
-                        referrerPolicy="no-referrer"
-                        onError={(e) => {
-                          e.currentTarget.src = "/dusk.jpg";
-                          markBadArt(matches[0].art);
-                        }}
-                        alt=""
-                      />
-                      <div className="ytm-top-result-body">
-                        <h3>{matches[0].title || "Untitled track"}</h3>
-                        <p>
-                          {[
-                            "Song",
-                            matches[0].artist || "Unknown artist",
-                            matches[0].album,
-                            matches[0].year,
-                            clock(matches[0].duration),
-                          ]
-                            .filter(Boolean)
-                            .join(" • ")}
-                        </p>
-                        <div className="ytm-top-result-actions">
-                          <button
-                            className="pill primary"
-                            onClick={() =>
-                              play(matches[0], [matches[0]], "Search")
-                            }
-                          >
-                            <Play fill="currentColor" /> Play
-                          </button>
-                          <button
-                            className="pill ytm-outline-pill"
-                            onClick={() =>
-                              startMix(matches[0], "Mix • " + matches[0].title)
-                            }
-                          >
-                            <Radio /> Start mix
-                          </button>
-                          <button
-                            className="pill ytm-outline-pill"
-                            onClick={() => playNext(matches[0])}
-                          >
-                            <ListStart /> Play next
-                          </button>
-                          <button
-                            className="ytm-top-more"
-                            aria-label={"More actions for " + matches[0].title}
-                            onClick={() => openActions(matches[0])}
-                          >
-                            <MoreVertical />
-                          </button>
+                    <div
+                      className={
+                        "ytm-top-result-grid " +
+                        (matches.length > 1 ? "split" : "")
+                      }
+                    >
+                      <div className="ytm-top-result">
+                        <img
+                          src={cover(matches[0])}
+                          referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            e.currentTarget.src = "/dusk.jpg";
+                            markBadArt(matches[0].art);
+                          }}
+                          alt=""
+                        />
+                        <div className="ytm-top-result-body">
+                          <h3>{matches[0].title || "Untitled track"}</h3>
+                          <p>
+                            {[
+                              "Song",
+                              matches[0].artist || "Unknown artist",
+                              clock(matches[0].duration),
+                            ]
+                              .filter(Boolean)
+                              .join(" • ")}
+                          </p>
+                          <div className="ytm-top-result-actions">
+                            <button
+                              className="pill primary"
+                              onClick={() =>
+                                play(matches[0], [matches[0]], "Search")
+                              }
+                            >
+                              <Play fill="currentColor" /> Play
+                            </button>
+                            <button
+                              className="pill ytm-outline-pill"
+                              onClick={() =>
+                                setModal({
+                                  type: "addToPlaylist",
+                                  track: matches[0],
+                                  newName: "",
+                                  error: "",
+                                })
+                              }
+                            >
+                              <ListPlus /> Save
+                            </button>
+                            <button
+                              className="pill ytm-outline-pill"
+                              onClick={() => playNext(matches[0])}
+                            >
+                              <ListStart /> Play next
+                            </button>
+                          </div>
                         </div>
+                        <button
+                          className="ytm-top-more ytm-top-more-corner"
+                          aria-label={"More actions for " + matches[0].title}
+                          onClick={() => openActions(matches[0])}
+                        >
+                          <MoreVertical />
+                        </button>
                       </div>
+                      {matches.length > 1 && (
+                        <div className="ytm-top-more-col">
+                          <span className="ytm-more-label">
+                            MORE FROM LIBRARY
+                          </span>
+                          {matches.slice(1, 4).map((mx) => (
+                            <div className="ytm-top-mini-row" key={mx.id}>
+                              <button
+                                type="button"
+                                className="ytm-top-mini-btn"
+                                onClick={() => play(mx, [mx], "Search")}
+                              >
+                                <img
+                                  src={cover(mx)}
+                                  referrerPolicy="no-referrer"
+                                  onError={(e) => {
+                                    e.currentTarget.src = "/dusk.jpg";
+                                    markBadArt(mx.art);
+                                  }}
+                                  alt=""
+                                />
+                                <span>
+                                  <strong>{mx.title || "Untitled track"}</strong>
+                                  <small>
+                                    {[mx.artist || "Unknown artist", clock(mx.duration)]
+                                      .filter(Boolean)
+                                      .join(" • ")}
+                                  </small>
+                                </span>
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -3259,6 +3364,13 @@ export default function App() {
 
             {list && (
               <div className="ytm-pl-detail-head">
+                <button
+                  className="ytm-back-all-link"
+                  aria-label="All playlists"
+                  onClick={() => L("")}
+                >
+                  <ArrowLeft /> All playlists
+                </button>
                 <div className="ytm-pl-hero-art">
                   {rows.length >= 4 ? (
                     <div className="ytm-collage">
@@ -3288,13 +3400,6 @@ export default function App() {
                   )}
                 </div>
                 <div className="ytm-pl-hero-meta">
-                  <button
-                    className="pill ytm-back-all"
-                    aria-label="All playlists"
-                    onClick={() => L("")}
-                  >
-                    <ArrowLeft /> All playlists
-                  </button>
                   <h2>{list}</h2>
                   <p className="ytm-pl-sub">
                     Playlist · {rows.length}{" "}
@@ -3746,9 +3851,39 @@ export default function App() {
                     <button className="ytm-link-btn" onClick={() => go(3)}>
                       All playlists <ChevronRight />
                     </button>
+                    <div className="ytm-carousel-arrows">
+                      <button
+                        type="button"
+                        className="ytm-carousel-btn"
+                        title="Scroll mixes left"
+                        aria-label="Scroll mixes left"
+                        onClick={() =>
+                          mixesShelfRef.current?.scrollBy({
+                            left: -460,
+                            behavior: "smooth",
+                          })
+                        }
+                      >
+                        <ChevronLeft />
+                      </button>
+                      <button
+                        type="button"
+                        className="ytm-carousel-btn"
+                        title="Scroll mixes right"
+                        aria-label="Scroll mixes right"
+                        onClick={() =>
+                          mixesShelfRef.current?.scrollBy({
+                            left: 460,
+                            behavior: "smooth",
+                          })
+                        }
+                      >
+                        <ChevronRight />
+                      </button>
+                    </div>
                   </div>
                 </div>
-                <div className="ytm-shelf-cards">
+                <div className="ytm-shelf-cards" ref={mixesShelfRef}>
                   {homeMixes.map((mix) => {
                     const cardThumbs = mix.items.slice(0, 4);
                     return (
@@ -3883,7 +4018,7 @@ export default function App() {
                       </div>
                       <button
                         type="button"
-                        className="pill ytm-save-queue-btn"
+                        className="pill ytm-save-queue-btn ytm-save-white"
                         disabled={!s.queue.length}
                         onClick={() =>
                           setModal({
@@ -3895,6 +4030,26 @@ export default function App() {
                         }
                       >
                         <ListPlus /> Save
+                      </button>
+                    </div>
+                    <div className="ytm-autoplay-top-row">
+                      <div className="ytm-automix-copy">
+                        <span className="ytm-automix-label">Auto-play</span>
+                        <small className="ytm-automix-sub">
+                          Add similar content to the end of the queue
+                        </small>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={s.auto}
+                        aria-label="Toggle Auto-play"
+                        className={"ytm-switch " + (s.auto ? "on" : "")}
+                        onClick={() => patch({ auto: !s.auto })}
+                      >
+                        <span className="ytm-switch-track">
+                          <span className="ytm-switch-thumb" />
+                        </span>
                       </button>
                     </div>
                     <div className="ytm-full-queue-list">
@@ -4151,16 +4306,8 @@ export default function App() {
             {repeatBtn}
             {shuffleBtn}
             <button
-              title="Queue"
-              aria-label="Queue"
-              aria-pressed={page === 7}
-              className={page === 7 ? "on" : ""}
-              onClick={toggleQueue}
-            >
-              <ListMusic />
-            </button>
-            <button
               className="ytm-expand-btn"
+              title={full ? "Minimize player" : "Expand player"}
               aria-label={full ? "Minimize player" : "Expand player"}
               onClick={() => F(!full)}
             >
@@ -4169,6 +4316,20 @@ export default function App() {
           </div>
         </div>
       </footer>
+
+      {msg && (
+        <div
+          className="ytm-toast"
+          role="alert"
+          title="Dismiss"
+          onClick={() => M("")}
+        >
+          <span>{msg}</span>
+          <button type="button" aria-label="Dismiss notification">
+            <X />
+          </button>
+        </div>
+      )}
 
       {modal && (
         <div

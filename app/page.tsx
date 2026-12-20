@@ -5,6 +5,7 @@ import {
   useRef,
   useMemo,
   type CSSProperties,
+  type ReactNode,
 } from "react";
 import { get, set, del, keys } from "idb-keyval";
 import { searchLibrary } from "./search";
@@ -43,6 +44,14 @@ import {
   ChevronUp,
   ChevronDown,
   RefreshCw,
+  ThumbsUp,
+  ThumbsDown,
+  MoreVertical,
+  Radio,
+  Pin,
+  Share2,
+  Ban,
+  ListPlus,
 } from "lucide-react";
 
 type Track = {
@@ -92,6 +101,7 @@ type ModalState =
   | {
       type: "createPlaylist";
       name: string;
+      seedIds?: string[];
       error: string;
     }
   | {
@@ -205,6 +215,39 @@ function posKey(isCloud: boolean) {
   return isCloud ? "still:cloud:position" : "position";
 }
 
+type PrefsState = {
+  likes: string[];
+  dislikes: string[];
+  counts: Record<string, number>;
+  pins: string[];
+  hidden: string[];
+  avoid: string[];
+};
+
+const emptyPrefs: PrefsState = {
+  likes: [],
+  dislikes: [],
+  counts: {},
+  pins: [],
+  hidden: [],
+  avoid: [],
+};
+
+type CloudUserState = {
+  app_state?: Partial<AppState> | null;
+  prefs?: Partial<PrefsState> | null;
+  position?: number | null;
+  queue_source?: string | null;
+  updated_at?: string | null;
+};
+
+function stripLocal(xs: unknown): string[] {
+  if (!Array.isArray(xs)) return [];
+  return xs
+    .map((x) => String(x || ""))
+    .filter((id) => id && !id.startsWith("local:"));
+}
+
 function isValidPlaylistName(name: string) {
   return !!name && !(name in Object.prototype);
 }
@@ -268,7 +311,20 @@ export default function App() {
     [external, E] = useState<Track[]>([]),
     [requests, J] = useState<Track[]>([]),
     [badArt, setBadArt] = useState<Record<string, true>>({}),
-    [modal, setModal] = useState<ModalState>(null);
+    [modal, setModal] = useState<ModalState>(null),
+    [queueSource, setQueueSource] = useState("Auto-play mix"),
+    [queueChip, setQueueChip] = useState("All"),
+    [playerTab, setPlayerTab] = useState<"upnext" | "related">("upnext"),
+    [searchTab, setSearchTab] = useState<"library" | "musicbrainz">("library"),
+    [prefs, setPrefs] = useState({
+      likes: [] as string[],
+      dislikes: [] as string[],
+      counts: {} as Record<string, number>,
+      pins: [] as string[],
+      hidden: [] as string[],
+      avoid: [] as string[],
+    }),
+    [menuTrack, setMenuTrack] = useState<Track | null>(null);
 
   const audio = useRef<HTMLAudioElement>(null),
     input = useRef<HTMLInputElement>(null),
@@ -279,7 +335,27 @@ export default function App() {
     lastVol = useRef(0.8),
     prevPage = useRef(0),
     pageRef = useRef(0),
-    tracksRef = useRef<Track[]>([]);
+    tracksRef = useRef<Track[]>([]),
+    cloudStateReady = useRef(false),
+    lastCloudUpdatedAt = useRef(""),
+    skipNextCloudPush = useRef(false),
+    cloudSyncTimer = useRef<ReturnType<typeof setTimeout> | null>(null),
+    lastPosPushAt = useRef(0),
+    sRef = useRef<AppState>(initial),
+    prefsRef = useRef<PrefsState>(emptyPrefs),
+    queueSourceRef = useRef("Auto-play mix"),
+    timeRef = useRef(0),
+    playingRef = useRef(false),
+    cloudRef = useRef(false),
+    sessionVerifiedRef = useRef(false);
+
+  sRef.current = s;
+  prefsRef.current = prefs;
+  queueSourceRef.current = queueSource;
+  timeRef.current = time;
+  playingRef.current = playing;
+  cloudRef.current = cloud;
+  sessionVerifiedRef.current = sessionVerified;
 
   const tracks = useMemo(
     () =>
@@ -511,6 +587,130 @@ export default function App() {
     };
   }, [cloud, ready, sessionVerified, cloudIds]);
 
+  function sanitizeStateForCloud(st: AppState): AppState {
+    const cleanLists: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(st.lists || {})) {
+      cleanLists[k] = stripLocal(v);
+    }
+    return {
+      ...st,
+      id: st.id && !st.id.startsWith("local:") ? st.id : "",
+      queue: stripLocal(st.queue),
+      history: stripLocal(st.history).slice(0, 200),
+      lists: cleanLists,
+    };
+  }
+
+  function sanitizePrefsForCloud(p: PrefsState): PrefsState {
+    const cleanCounts: Record<string, number> = {};
+    for (const [k, v] of Object.entries(p.counts || {})) {
+      if (k && !k.startsWith("local:") && Number.isFinite(v) && v > 0) {
+        cleanCounts[k] = Math.floor(v);
+      }
+    }
+    return {
+      likes: stripLocal(p.likes),
+      dislikes: stripLocal(p.dislikes),
+      counts: cleanCounts,
+      pins: stripLocal(p.pins).slice(0, 12),
+      hidden: stripLocal(p.hidden),
+      avoid: stripLocal(p.avoid),
+    };
+  }
+
+  async function pushCloudState(
+    keepalive = false,
+    overridePos?: number,
+    overrideApp?: AppState,
+    overridePrefs?: PrefsState,
+  ) {
+    if (!cloudRef.current && !overrideApp) return;
+    const st = sanitizeStateForCloud(overrideApp || sRef.current);
+    const pr = sanitizePrefsForCloud(overridePrefs || prefsRef.current);
+    const pos =
+      typeof overridePos === "number" && Number.isFinite(overridePos)
+        ? Math.max(0, overridePos)
+        : Math.max(0, timeRef.current || 0);
+    const payload = JSON.stringify({
+      app_state: st,
+      prefs: pr,
+      position: pos,
+      queue_source: queueSourceRef.current || "Auto-play mix",
+    });
+    lastPosPushAt.current = Date.now();
+    try {
+      const res = await fetch("/api?state", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: payload,
+        keepalive,
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { updated_at?: string };
+      if (data?.updated_at) lastCloudUpdatedAt.current = data.updated_at;
+    } catch {
+      // Offline or aborted; localStorage keeps local backup and next sync retries.
+    }
+  }
+
+  function applyCloudUserState(userState: CloudUserState, syncPos = true) {
+    const rawApp = userState.app_state || {};
+    const nextState: AppState = {
+      ...initial,
+      ...rawApp,
+      queue: Array.isArray(rawApp.queue) ? rawApp.queue : [],
+      history: Array.isArray(rawApp.history) ? rawApp.history : [],
+      lists:
+        rawApp.lists && typeof rawApp.lists === "object" ? rawApp.lists : {},
+      id: typeof rawApp.id === "string" ? rawApp.id : "",
+      auto: typeof rawApp.auto === "boolean" ? rawApp.auto : initial.auto,
+      repeat:
+        typeof rawApp.repeat === "number" ? rawApp.repeat : initial.repeat,
+      shuffle:
+        typeof rawApp.shuffle === "boolean" ? rawApp.shuffle : initial.shuffle,
+      volume:
+        typeof rawApp.volume === "number" ? rawApp.volume : initial.volume,
+    };
+    const rawPrefs = userState.prefs || {};
+    const nextPrefs: PrefsState = {
+      likes: Array.isArray(rawPrefs.likes) ? rawPrefs.likes : [],
+      dislikes: Array.isArray(rawPrefs.dislikes) ? rawPrefs.dislikes : [],
+      counts:
+        rawPrefs.counts && typeof rawPrefs.counts === "object"
+          ? rawPrefs.counts
+          : {},
+      pins: Array.isArray(rawPrefs.pins) ? rawPrefs.pins : [],
+      hidden: Array.isArray(rawPrefs.hidden) ? rawPrefs.hidden : [],
+      avoid: Array.isArray(rawPrefs.avoid) ? rawPrefs.avoid : [],
+    };
+    if (nextState.volume > 0) lastVol.current = nextState.volume;
+    skipNextCloudPush.current = true;
+    S(nextState);
+    setPrefs(nextPrefs);
+    localStorage.setItem("still:cloud", JSON.stringify(nextState));
+    localStorage.setItem("still-dial", JSON.stringify(nextPrefs));
+    if (
+      typeof userState.queue_source === "string" &&
+      userState.queue_source.trim()
+    ) {
+      setQueueSource(userState.queue_source.trim());
+    }
+    if (
+      syncPos &&
+      typeof userState.position === "number" &&
+      Number.isFinite(userState.position) &&
+      userState.position >= 0 &&
+      !playingRef.current
+    ) {
+      restoredPos.current = userState.position;
+      H(userState.position);
+      localStorage.setItem(posKey(true), String(userState.position));
+    }
+    if (userState.updated_at) {
+      lastCloudUpdatedAt.current = userState.updated_at;
+    }
+  }
+
   async function load() {
     let optimisticApplied = false;
     try {
@@ -518,6 +718,7 @@ export default function App() {
       const initPromise = api("init") as Promise<{
         signedIn: boolean;
         tracks: Track[];
+        userState?: CloudUserState | null;
       }>;
       const [idbKeys, cachedCloud] = await Promise.all([
         keys(),
@@ -559,17 +760,31 @@ export default function App() {
           }
         }
         const allCloud = mergePendingUploads(initialRows);
-        if (!optimisticApplied) {
+        C(true);
+        if (initRes.userState) {
+          applyCloudUserState(initRes.userState, true);
+        } else {
           const loadedState = readState(true);
-          if (loadedState.volume > 0) lastVol.current = loadedState.volume;
-          restoredPos.current = Number(localStorage.getItem(posKey(true)) || 0);
-          C(true);
-          S(loadedState);
+          const localPrefs =
+            safeJson<Partial<PrefsState>>(localStorage.getItem("still-dial")) ||
+            {};
+          const mergedPrefs: PrefsState = { ...emptyPrefs, ...localPrefs };
+          const localPos = Number(localStorage.getItem(posKey(true)) || 0);
+          if (!optimisticApplied) {
+            if (loadedState.volume > 0) lastVol.current = loadedState.volume;
+            restoredPos.current = localPos;
+            S(loadedState);
+          }
+          setPrefs(mergedPrefs);
+          await pushCloudState(false, localPos, loadedState, mergedPrefs);
         }
+        cloudStateReady.current = true;
         setCloudTracks(allCloud);
         set("cloud:tracks", allCloud).catch(() => {});
         setSessionVerified(true);
       } else {
+        cloudStateReady.current = false;
+        lastCloudUpdatedAt.current = "";
         localStorage.removeItem("still:signedIn");
         del("cloud:tracks").catch(() => {});
         const loadedState = readState(false);
@@ -616,6 +831,60 @@ export default function App() {
     }
     if (audio.current) audio.current.volume = s.volume;
   }, [s, ready, cloud]);
+
+  useEffect(() => {
+    if (!cloud || !sessionVerified || !cloudStateReady.current) return;
+    if (skipNextCloudPush.current) {
+      skipNextCloudPush.current = false;
+      return;
+    }
+    if (cloudSyncTimer.current) clearTimeout(cloudSyncTimer.current);
+    cloudSyncTimer.current = setTimeout(() => {
+      pushCloudState(false);
+    }, 600);
+    return () => {
+      if (cloudSyncTimer.current) clearTimeout(cloudSyncTimer.current);
+    };
+  }, [s, prefs, queueSource, cloud, sessionVerified]);
+
+  useEffect(() => {
+    const onVisibility = async () => {
+      if (!cloudRef.current || !sessionVerifiedRef.current || !cloudStateReady.current)
+        return;
+      if (document.visibilityState === "hidden") {
+        pushCloudState(true);
+        return;
+      }
+      if (document.visibilityState === "visible" && !playingRef.current) {
+        try {
+          const res = await fetch("/api?state", { cache: "no-store" });
+          if (!res.ok) return;
+          const data = (await res.json()) as { userState?: CloudUserState | null };
+          const remote = data?.userState;
+          if (
+            remote?.updated_at &&
+            (!lastCloudUpdatedAt.current ||
+              remote.updated_at > lastCloudUpdatedAt.current)
+          ) {
+            applyCloudUserState(remote, true);
+          }
+        } catch {
+          // Ignore transient network errors on tab focus.
+        }
+      }
+    };
+    const onPageHide = () => {
+      if (cloudRef.current && sessionVerifiedRef.current && cloudStateReady.current) {
+        pushCloudState(true);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+    };
+  }, []);
 
   useEffect(() => {
     const a = audio.current!;
@@ -720,9 +989,14 @@ export default function App() {
     };
   }, [t?.id, cloud, playTrigger]);
 
-  function play(x: Track, rows?: Track[]) {
+  function play(x: Track, rows?: Track[], sourceLabel?: string) {
     M("");
-    if (rows) patch({ queue: rows.map((r) => r.id) });
+    if (sourceLabel) setQueueSource(sourceLabel);
+    else if (rows && rows.length === 1) setQueueSource("Auto-play mix");
+    if (rows) {
+      setQueueChip("All");
+      patch({ queue: rows.map((r) => r.id) });
+    }
     if (x.id === s.id) {
       if (audio.current?.hasAttribute("src")) {
         audio.current.play().catch((err) => {
@@ -800,7 +1074,212 @@ export default function App() {
   const resolve = (ids: string[]) =>
     ids.map((id) => tracks.find((x) => x.id === id)).filter(Boolean) as Track[];
 
-  function getUpcomingIds(count = 3): string[] {
+  function remember(next: typeof prefs) {
+    setPrefs(next);
+    localStorage.setItem("still-dial", JSON.stringify(next));
+  }
+
+  function rate(id: string, kind: "likes" | "dislikes" | "avoid") {
+    const clear = (xs: string[]) => xs.filter((v) => v !== id);
+    const next = {
+      ...prefs,
+      likes: clear(prefs.likes),
+      dislikes: clear(prefs.dislikes),
+      avoid: clear(prefs.avoid),
+    };
+    if (!prefs[kind].includes(id)) next[kind].push(id);
+    remember(next);
+  }
+
+  const allowed = (x: Track) =>
+    !prefs.dislikes.includes(x.id) && !prefs.avoid.includes(x.id);
+
+  function addToQueue(x: Track) {
+    if (x.source) return;
+    const base = s.queue.filter((id) => id !== x.id);
+    const withCurrent =
+      s.id && !base.includes(s.id) ? [s.id, ...base] : base;
+    const nextQueue = [...withCurrent, x.id];
+    patch({ queue: nextQueue });
+    M('Added "' + (x.title || "track") + '" to queue.');
+  }
+
+  function startMix(x: Track, sourceLabel?: string) {
+    play(x, [x], sourceLabel || "Mix • " + (x.title || "Track"));
+  }
+
+  function playFromAutomix(x: Track) {
+    const base = resolve(s.queue).filter((item) => item.id !== x.id);
+    play(x, [...base, x], queueSource);
+  }
+
+  const { automixPool, automixChips, automixTracks, relatedTracks } =
+    useMemo(() => {
+      const seed = t || tracks[0];
+      if (!seed) {
+        return {
+          automixPool: [] as Track[],
+          automixChips: ["All"] as string[],
+          automixTracks: [] as Track[],
+          relatedTracks: [] as Track[],
+        };
+      }
+      const splitArtists = (artist = "") =>
+        artist
+          .toLowerCase()
+          .split(/,|&|\bfeat\.?\b|\bft\.?\b|\bx\b|\//i)
+          .map((part) => part.trim())
+          .filter((part) => part.length >= 3);
+      const seedArtists = new Set(splitArtists(seed.artist));
+      const seedArtistExact = (seed.artist || "").trim().toLowerCase();
+      const seedAlbum = (seed.album || "").trim().toLowerCase();
+      const seedGenre = (seed.genre || "").trim().toLowerCase();
+      const seedYear = Number(seed.year) || 0;
+      const recentIds = new Set(s.history.slice(0, 8));
+      const olderHistoryIds = new Set(s.history.slice(0, 20));
+      const tasteSources = resolve([
+        ...s.history.slice(0, 25),
+        ...prefs.likes,
+        ...prefs.pins,
+      ]);
+      const tasteArtists = new Set(
+        tasteSources.flatMap((tr) => splitArtists(tr.artist)),
+      );
+      const tasteGenres = new Set(
+        tasteSources
+          .map((tr) => (tr.genre || "").trim().toLowerCase())
+          .filter(Boolean),
+      );
+      const tieScore = (key: string) => {
+        let h = 2166136261;
+        for (let i = 0; i < key.length; i++) {
+          h ^= key.charCodeAt(i);
+          h = Math.imul(h, 16777619);
+        }
+        return ((h >>> 0) % 1000) / 1000;
+      };
+
+      const queuedSet = new Set(s.queue);
+      const scoreTrack = (x: Track) => {
+        const artistLower = (x.artist || "").trim().toLowerCase();
+        const xArtists = splitArtists(x.artist);
+        const sharedArtists = xArtists.filter((a) =>
+          seedArtists.has(a),
+        ).length;
+        const xAlbum = (x.album || "").trim().toLowerCase();
+        const xGenre = (x.genre || "").trim().toLowerCase();
+        const xYear = Number(x.year) || 0;
+        let score = tieScore(seed.id + ":" + x.id);
+        if (seedArtistExact && artistLower === seedArtistExact) score += 7;
+        else if (sharedArtists > 0) score += 4 * sharedArtists;
+        if (seedAlbum && xAlbum === seedAlbum) score += 3.5;
+        if (seedGenre && xGenre === seedGenre) score += 3;
+        if (seedYear && xYear && Math.abs(seedYear - xYear) <= 4) score += 1.2;
+        if (xArtists.some((a) => tasteArtists.has(a))) score += 1.8;
+        if (xGenre && tasteGenres.has(xGenre)) score += 1.4;
+        if (prefs.likes.includes(x.id)) score += 1.5;
+        if ((prefs.counts[x.id] || 0) > 0) score += 0.5;
+        if (recentIds.has(x.id)) score -= 6;
+        else if (olderHistoryIds.has(x.id)) score -= 2.5;
+        return score;
+      };
+
+      const rankedCandidates = tracks
+        .filter((x) => x.id !== s.id && !queuedSet.has(x.id) && allowed(x))
+        .map((x) => ({ x, score: scoreTrack(x) }))
+        .sort((a, b) => b.score - a.score);
+
+      const diversified: Track[] = [];
+      const waiting = [...rankedCandidates];
+      let lastArtist = "";
+      while (waiting.length && diversified.length < 30) {
+        let pickIdx = 0;
+        if (lastArtist && waiting.length > 1) {
+          const altIdx = waiting.findIndex(
+            (entry, idx) =>
+              idx <= 4 &&
+              (entry.x.artist || "").trim().toLowerCase() !== lastArtist &&
+              waiting[0].score - entry.score <= 3,
+          );
+          if (altIdx > 0) pickIdx = altIdx;
+        }
+        const [picked] = waiting.splice(pickIdx, 1);
+        diversified.push(picked.x);
+        lastArtist = (picked.x.artist || "").trim().toLowerCase();
+      }
+
+      const genreCounts = new Map<string, number>();
+      for (const item of diversified) {
+        const g = (item.genre || "").trim();
+        if (g) genreCounts.set(g, (genreCounts.get(g) || 0) + 1);
+      }
+      const topGenres = Array.from(genreCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([g]) => g);
+
+      const hasDiscover = diversified.some(
+        (x) => !s.history.includes(x.id) && !(prefs.counts[x.id] > 0),
+      );
+      const hasFamiliar = diversified.some(
+        (x) =>
+          prefs.likes.includes(x.id) ||
+          (prefs.counts[x.id] || 0) > 0 ||
+          s.history.includes(x.id),
+      );
+      const chips = ["All"];
+      if (hasDiscover) chips.push("Discover");
+      if (hasFamiliar) chips.push("Familiar");
+      for (const g of topGenres) {
+        if (!chips.includes(g)) chips.push(g);
+      }
+
+      const filtered =
+        queueChip === "Discover"
+          ? diversified.filter(
+              (x) => !s.history.includes(x.id) && !(prefs.counts[x.id] > 0),
+            )
+          : queueChip === "Familiar"
+            ? diversified.filter(
+                (x) =>
+                  prefs.likes.includes(x.id) ||
+                  (prefs.counts[x.id] || 0) > 0 ||
+                  s.history.includes(x.id),
+              )
+            : queueChip !== "All"
+              ? diversified.filter(
+                  (x) =>
+                    (x.genre || "").trim().toLowerCase() ===
+                    queueChip.toLowerCase(),
+                )
+              : diversified;
+
+      const finalAutomix = (filtered.length ? filtered : diversified).slice(
+        0,
+        15,
+      );
+
+      const related = tracks
+        .filter((x) => x.id !== s.id && allowed(x))
+        .map((x) => ({ x, score: scoreTrack(x) }))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 12)
+        .map((entry) => entry.x);
+
+      return {
+        automixPool: diversified,
+        automixChips: chips,
+        automixTracks: finalAutomix,
+        relatedTracks: related,
+      };
+    }, [tracks, t, s.id, s.queue, s.history, prefs, queueChip]);
+
+  const automixIdsKey = automixTracks
+    .slice(0, 3)
+    .map((x) => x.id)
+    .join(",");
+
+  function getManualUpcomingIds(count = 3): string[] {
     const queue = resolve(s.queue);
     if (!queue.length) return [];
     if (!s.shuffle) {
@@ -866,6 +1345,20 @@ export default function App() {
     return picked.slice(0, count);
   }
 
+  function getUpcomingIds(count = 3): string[] {
+    const upcoming = getManualUpcomingIds(count);
+    if (upcoming.length >= count || !s.auto || s.repeat === 1) {
+      return upcoming.slice(0, count);
+    }
+    for (const candidate of automixTracks) {
+      if (candidate.id !== s.id && !upcoming.includes(candidate.id)) {
+        upcoming.push(candidate.id);
+        if (upcoming.length >= count) break;
+      }
+    }
+    return upcoming;
+  }
+
   function nextTrack() {
     const nextId = getUpcomingIds(1)[0];
     if (!nextId) return undefined;
@@ -912,10 +1405,12 @@ export default function App() {
   }, [
     playing,
     buffering,
+    s.auto,
     s.repeat,
     s.shuffle,
     s.id,
     s.queue,
+    automixIdsKey,
     cloudTracks,
     localTracks,
     cloud,
@@ -949,22 +1444,34 @@ export default function App() {
         play(rows[0]);
         return;
       }
-      const x = nextTrack() || (!end ? rows[0] : undefined);
-      if (!x) {
-        if (end && s.auto) {
-          const pick = recommend();
-          if (pick) {
-            patch({ queue: [...s.queue, pick.id] });
-            play(pick);
-          }
+      const manualId = getManualUpcomingIds(1)[0];
+      const nextManual = manualId
+        ? tracks.find((tr) => tr.id === manualId)
+        : undefined;
+      if (nextManual) {
+        if (nextManual.id === s.id) {
+          H(0);
+          a.currentTime = 0;
         }
+        play(nextManual);
         return;
       }
-      if (x.id === s.id) {
-        H(0);
-        a.currentTime = 0;
+      if (s.auto) {
+        const pick = automixTracks[0] || recommend();
+        if (pick) {
+          patch({ queue: [...s.queue, pick.id] });
+          play(pick);
+          return;
+        }
       }
-      play(x);
+      if (end) return;
+      if (rows[0]) {
+        if (rows[0].id === s.id) {
+          H(0);
+          a.currentTime = 0;
+        }
+        play(rows[0]);
+      }
       return;
     }
     const prevIdx = i <= 0 ? rows.length - 1 : i - 1;
@@ -1265,13 +1772,13 @@ export default function App() {
     return true;
   }
 
-  function createPlaylist(name: string) {
+  function createPlaylist(name: string, seedIds?: string[]) {
     const trimmed = name.trim();
     if (!trimmed) return "Enter a playlist name.";
     if (!isValidPlaylistName(trimmed)) return "Invalid playlist name.";
     if (Object.prototype.hasOwnProperty.call(s.lists, trimmed))
       return 'A playlist named "' + trimmed + '" already exists.';
-    patch({ lists: { ...s.lists, [trimmed]: [] } });
+    patch({ lists: { ...s.lists, [trimmed]: seedIds || [] } });
     L(trimmed);
     return "";
   }
@@ -1390,15 +1897,6 @@ export default function App() {
     .sort((a, b) => b[1] - a[1])
     .slice(0, 7)
     .map(([name]) => name);
-  const [prefs, setPrefs] = useState({
-    likes: [] as string[],
-    dislikes: [] as string[],
-    counts: {} as Record<string, number>,
-    pins: [] as string[],
-    hidden: [] as string[],
-    avoid: [] as string[],
-  });
-  const [menuTrack, setMenuTrack] = useState<Track | null>(null);
   const hold = useRef<ReturnType<typeof setTimeout> | null>(null),
     origin = useRef([0, 0]),
     suppress = useRef(false);
@@ -1414,24 +1912,8 @@ export default function App() {
       Q(query);
     }
   }, []);
-  function remember(next: typeof prefs) {
-    setPrefs(next);
-    localStorage.setItem("still-dial", JSON.stringify(next));
-  }
-  function rate(id: string, kind: "likes" | "dislikes" | "avoid") {
-    const clear = (xs: string[]) => xs.filter((v) => v !== id);
-    const next = {
-      ...prefs,
-      likes: clear(prefs.likes),
-      dislikes: clear(prefs.dislikes),
-      avoid: clear(prefs.avoid),
-    };
-    if (!prefs[kind].includes(id)) next[kind].push(id);
-    remember(next);
-  }
-  const allowed = (x: Track) =>
-    !prefs.dislikes.includes(x.id) && !prefs.avoid.includes(x.id);
   const { speedDialTracks, quickPicks } = useMemo(() => {
+    const order = new Map(tracks.map((x, idx) => [x.id, idx]));
     const ranked = tracks
       .filter(allowed)
       .sort(
@@ -1440,7 +1922,7 @@ export default function App() {
           Number(prefs.likes.includes(b.id)) -
             Number(prefs.likes.includes(a.id)) ||
           Number(s.history.includes(b.id)) - Number(s.history.includes(a.id)) ||
-          a.title.localeCompare(b.title),
+          (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0),
       );
     const eligible = ranked.filter((x) => !prefs.hidden.includes(x.id));
     const favorites = eligible.filter((x) => prefs.likes.includes(x.id));
@@ -1454,9 +1936,8 @@ export default function App() {
       new Map(dialPool.map((x) => [x.id, x])).values(),
     ).slice(0, 6);
     const dialIds = new Set(speedDialTracks.map((x) => x.id));
-    const quickPicks = ranked.filter(
-      (x) => !dialIds.has(x.id) && !prefs.likes.includes(x.id),
-    );
+    const nonDial = ranked.filter((x) => !dialIds.has(x.id));
+    const quickPicks = nonDial.length >= 4 ? nonDial : ranked;
     return { speedDialTracks, quickPicks };
   }, [tracks, prefs, s.history]);
   const listen = useRef({ id: "", pos: 0, seconds: 0, counted: false });
@@ -1470,9 +1951,14 @@ export default function App() {
     if (delta > 0 && delta <= 2) run.seconds += delta;
     if (!run.counted && run.seconds >= Math.min(30, (a.duration || 60) / 2)) {
       run.counted = true;
-      remember({
-        ...prefs,
-        counts: { ...prefs.counts, [s.id]: (prefs.counts[s.id] || 0) + 1 },
+      const trackId = s.id;
+      setPrefs((cur) => {
+        const next = {
+          ...cur,
+          counts: { ...cur.counts, [trackId]: (cur.counts[trackId] || 0) + 1 },
+        };
+        localStorage.setItem("still-dial", JSON.stringify(next));
+        return next;
       });
     }
   }
@@ -1495,11 +1981,11 @@ export default function App() {
             ? resolve(s.lists[list] || [])
             : []
           : page === 1
-            ? matches.length
-              ? external.length
-                ? [...matches, ...external]
-                : matches
-              : external
+            ? searchTab === "musicbrainz"
+              ? external
+              : matches.length
+                ? matches
+                : external
             : page === 5
               ? requests
               : page === 2 && sort !== "Newest"
@@ -1524,6 +2010,91 @@ export default function App() {
                 : page === 0
                   ? homeFilteredTracks
                   : tracks;
+
+  const homeMixes = useMemo(() => {
+    if (tracks.length < 4) return [];
+    const out: {
+      id: string;
+      title: string;
+      subtitle: string;
+      items: Track[];
+      playlistName?: string;
+    }[] = [];
+    for (const name of Object.keys(s.lists).slice(0, 4)) {
+      const items = resolve(s.lists[name] || []);
+      if (items.length) {
+        out.push({
+          id: "pl:" + name,
+          title: name,
+          subtitle: `Playlist • ${items.length} ${items.length === 1 ? "song" : "songs"}`,
+          items,
+          playlistName: name,
+        });
+      }
+    }
+    const likedList = resolve(prefs.likes).filter(allowed);
+    if (likedList.length >= 2) {
+      out.push({
+        id: "mix:liked",
+        title: "Liked Mix",
+        subtitle:
+          likedList
+            .slice(0, 3)
+            .map((x) => x.artist)
+            .filter(Boolean)
+            .join(", ") || "Your favorites",
+        items: likedList,
+      });
+    }
+    const byGenre = new Map<string, Track[]>();
+    const byArtist = new Map<string, Track[]>();
+    for (const tr of tracks) {
+      if (!allowed(tr)) continue;
+      const g = (tr.genre || "").trim();
+      if (g) byGenre.set(g, [...(byGenre.get(g) || []), tr]);
+      const a = (tr.artist || "").trim();
+      if (a && a !== "Unknown artist")
+        byArtist.set(a, [...(byArtist.get(a) || []), tr]);
+    }
+    for (const [g, listTracks] of Array.from(byGenre.entries())
+      .filter(([, arr]) => arr.length >= 2)
+      .sort((a, b) => b[1].length - a[1].length)
+      .slice(0, 3)) {
+      out.push({
+        id: "mix:genre:" + g,
+        title: `${g} Mix`,
+        subtitle: listTracks
+          .slice(0, 3)
+          .map((x) => x.artist)
+          .filter(Boolean)
+          .join(", "),
+        items: listTracks,
+      });
+    }
+    for (const [artName, listTracks] of Array.from(byArtist.entries())
+      .filter(([, arr]) => arr.length >= 2)
+      .sort((a, b) => b[1].length - a[1].length)
+      .slice(0, 3)) {
+      out.push({
+        id: "mix:artist:" + artName,
+        title: `${artName} Radio`,
+        subtitle: `${listTracks.length} songs in your library`,
+        items: listTracks,
+      });
+    }
+    const forgotten = tracks.filter(
+      (x) => allowed(x) && !s.history.slice(0, 12).includes(x.id),
+    );
+    if (forgotten.length >= 3) {
+      out.push({
+        id: "mix:discover",
+        title: "Discover Mix",
+        subtitle: "Less-played gems from your library",
+        items: forgotten.slice(0, 15),
+      });
+    }
+    return out.slice(0, 8);
+  }, [tracks, s.lists, s.history, prefs]);
 
   function move(i: number, d: number) {
     const ids = rows.map((r) => r.id);
@@ -1557,17 +2128,31 @@ export default function App() {
     "--seek-pct": seekProgressPct + "%",
   } as CSSProperties;
 
+  const shuffleBtn = (
+    <button
+      className={"sec-ctrl " + (s.shuffle ? "on" : "")}
+      title={s.shuffle ? "Shuffle on" : "Shuffle off"}
+      aria-label="Shuffle"
+      aria-pressed={s.shuffle}
+      onClick={() => patch({ shuffle: !s.shuffle })}
+    >
+      <Shuffle />
+    </button>
+  );
+
+  const repeatBtn = (
+    <button
+      className={"sec-ctrl " + (s.repeat ? "on" : "")}
+      title={["Repeat off", "Repeat one", "Repeat all"][s.repeat]}
+      aria-label={["Repeat off", "Repeat one", "Repeat all"][s.repeat]}
+      onClick={() => patch({ repeat: (s.repeat + 1) % 3 })}
+    >
+      {s.repeat === 1 ? <Repeat1 /> : <Repeat />}
+    </button>
+  );
+
   const controls = (
     <div className="controls">
-      <button
-        className={"sec-ctrl " + (s.shuffle ? "on" : "")}
-        title={s.shuffle ? "Shuffle on" : "Shuffle off"}
-        aria-label="Shuffle"
-        aria-pressed={s.shuffle}
-        onClick={() => patch({ shuffle: !s.shuffle })}
-      >
-        <Shuffle />
-      </button>
       <button title="Previous" disabled={!t} onClick={() => step(-1)}>
         <SkipBack />
       </button>
@@ -1588,14 +2173,6 @@ export default function App() {
       </button>
       <button title="Next" disabled={!t} onClick={() => step(1)}>
         <SkipForward />
-      </button>
-      <button
-        className={"sec-ctrl " + (s.repeat ? "on" : "")}
-        title={["Repeat off", "Repeat one", "Repeat all"][s.repeat]}
-        aria-label={["Repeat off", "Repeat one", "Repeat all"][s.repeat]}
-        onClick={() => patch({ repeat: (s.repeat + 1) % 3 })}
-      >
-        {s.repeat === 1 ? <Repeat1 /> : <Repeat />}
       </button>
     </div>
   );
@@ -1695,16 +2272,136 @@ export default function App() {
     stopHold();
     setMenuTrack(x);
   }
-  function action(label: string, fn: () => void) {
+  function action(
+    icon: ReactNode,
+    label: string,
+    fn: () => void,
+    active = false,
+  ) {
     return (
       <button
+        className={active ? "active" : undefined}
         onClick={() => {
           setMenuTrack(null);
           fn();
         }}
       >
-        {label}
+        {icon}
+        <span>{label}</span>
       </button>
+    );
+  }
+
+  function renderAutomixSection(isFullView: boolean) {
+    return (
+      <div className="ytm-automix-section">
+        <div className="ytm-automix-divider">
+          <div className="ytm-automix-copy">
+            <span className="ytm-automix-label">
+              {s.auto ? "Auto-play is on" : "Auto-play is off"}
+            </span>
+            <small className="ytm-automix-sub">
+              {s.auto
+                ? "Add similar content to the end of the queue"
+                : "Turn on to preview upcoming similar tracks"}
+            </small>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={s.auto}
+            aria-label="Toggle Auto-play"
+            className={"ytm-switch " + (s.auto ? "on" : "")}
+            onClick={() => patch({ auto: !s.auto })}
+          >
+            <span className="ytm-switch-track">
+              <span className="ytm-switch-thumb" />
+            </span>
+          </button>
+        </div>
+
+        {s.auto && (
+          <>
+            {automixChips.length > 1 && (
+              <div className="ytm-queue-chips">
+                {automixChips.map((chipLabel) => (
+                  <button
+                    key={chipLabel}
+                    type="button"
+                    className={
+                      "ytm-chip " + (queueChip === chipLabel ? "on" : "")
+                    }
+                    onClick={() => setQueueChip(chipLabel)}
+                  >
+                    {chipLabel}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div
+              id={isFullView || !full ? "automix-contents" : undefined}
+              className="ytm-automix-list"
+            >
+              {automixTracks.length ? (
+                automixTracks.map((ax) => (
+                  <div className="ytm-automix-row" key={ax.id}>
+                    <button
+                      type="button"
+                      className="ytm-upnext-row"
+                      onClick={() => playFromAutomix(ax)}
+                    >
+                      <span className="thumb-wrap">
+                        <img
+                          src={cover(ax)}
+                          referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            e.currentTarget.src = "/dusk.jpg";
+                            markBadArt(ax.art);
+                          }}
+                          alt=""
+                        />
+                        <span className="thumb-play" aria-hidden="true">
+                          <Play fill="currentColor" />
+                        </span>
+                      </span>
+                      <span className="ytm-upnext-meta">
+                        <strong>{ax.title || "Untitled track"}</strong>
+                        <small>{ax.artist || "Unknown artist"}</small>
+                      </span>
+                      <span className="ytm-upnext-dur">
+                        {clock(ax.duration)}
+                      </span>
+                    </button>
+                    <div className="ytm-automix-acts">
+                      <button
+                        type="button"
+                        title="Play next"
+                        aria-label={"Play " + (ax.title || "track") + " next"}
+                        onClick={() => playNext(ax)}
+                      >
+                        <ListStart />
+                      </button>
+                      <button
+                        type="button"
+                        title="More actions"
+                        aria-label={"Song actions for " + (ax.title || "track")}
+                        onClick={() => openActions(ax)}
+                      >
+                        <MoreVertical />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              ) : (
+                <p className="ytm-upnext-empty">
+                  Add more tracks to generate Auto-play recommendations.
+                </p>
+              )}
+            </div>
+          </>
+        )}
+      </div>
     );
   }
 
@@ -1730,22 +2427,25 @@ export default function App() {
             aria-label="Song actions"
             onClick={(e) => e.stopPropagation()}
           >
-            <strong>{menuTrack.title}</strong>
-            {action(
-              prefs.likes.includes(menuTrack.id) ? "Undo like" : "Like song",
-              () => rate(menuTrack.id, "likes"),
-            )}
-            {action(
-              prefs.dislikes.includes(menuTrack.id)
-                ? "Undo dislike"
-                : "Dislike song",
-              () => rate(menuTrack.id, "dislikes"),
-            )}
-            {action("Play next", () => playNext(menuTrack))}
-            {action("Add to queue", () =>
-              patch({ queue: Array.from(new Set([...s.queue, menuTrack.id])) }),
-            )}
-            {action("Save to playlist", () =>
+            <div className="dial-header">
+              <img
+                src={cover(menuTrack)}
+                referrerPolicy="no-referrer"
+                onError={(e) => {
+                  e.currentTarget.src = "/dusk.jpg";
+                  markBadArt(menuTrack.art);
+                }}
+                alt=""
+              />
+              <div>
+                <strong>{menuTrack.title || "Untitled track"}</strong>
+                <small>{menuTrack.artist || "Unknown artist"}</small>
+              </div>
+            </div>
+            {action(<Radio />, "Start mix", () => startMix(menuTrack))}
+            {action(<ListStart />, "Play next", () => playNext(menuTrack))}
+            {action(<ListEnd />, "Add to queue", () => addToQueue(menuTrack))}
+            {action(<ListPlus />, "Save to playlist", () =>
               setModal({
                 type: "addToPlaylist",
                 track: menuTrack,
@@ -1753,7 +2453,31 @@ export default function App() {
                 error: "",
               }),
             )}
-            {action("Share song", async () => {
+            {action(
+              <ThumbsUp />,
+              prefs.likes.includes(menuTrack.id) ? "Undo like" : "Like song",
+              () => rate(menuTrack.id, "likes"),
+              prefs.likes.includes(menuTrack.id),
+            )}
+            {action(<Pencil />, "Edit track details", () =>
+              openEditModal(menuTrack),
+            )}
+            {action(
+              <Pin />,
+              prefs.pins.includes(menuTrack.id)
+                ? "Unpin from Speed Dial"
+                : "Pin to Speed Dial",
+              () =>
+                remember({
+                  ...prefs,
+                  hidden: prefs.hidden.filter((id) => id !== menuTrack.id),
+                  pins: prefs.pins.includes(menuTrack.id)
+                    ? prefs.pins.filter((id) => id !== menuTrack.id)
+                    : [menuTrack.id, ...prefs.pins].slice(0, 6),
+                }),
+              prefs.pins.includes(menuTrack.id),
+            )}
+            {action(<Share2 />, "Share song", async () => {
               const u = new URL(location.href);
               u.searchParams.set("song", menuTrack.title);
               u.hash = "search";
@@ -1772,27 +2496,26 @@ export default function App() {
               }
             })}
             {action(
-              prefs.pins.includes(menuTrack.id)
-                ? "Unpin from Speed Dial"
-                : "Pin to Speed Dial",
-              () =>
-                remember({
-                  ...prefs,
-                  pins: prefs.pins.includes(menuTrack.id)
-                    ? prefs.pins.filter((id) => id !== menuTrack.id)
-                    : [menuTrack.id, ...prefs.pins].slice(0, 6),
-                }),
-            )}
-            {action("Remove from Speed Dial", () =>
-              remember({ ...prefs, hidden: [...prefs.hidden, menuTrack.id] }),
+              <ThumbsDown />,
+              prefs.dislikes.includes(menuTrack.id)
+                ? "Undo dislike"
+                : "Dislike song",
+              () => rate(menuTrack.id, "dislikes"),
+              prefs.dislikes.includes(menuTrack.id),
             )}
             {action(
+              <Ban />,
               prefs.avoid.includes(menuTrack.id)
                 ? "Undo not interested"
                 : "Not interested",
               () => rate(menuTrack.id, "avoid"),
+              prefs.avoid.includes(menuTrack.id),
             )}
-            <button autoFocus onClick={() => setMenuTrack(null)}>
+            <button
+              className="dial-close"
+              autoFocus
+              onClick={() => setMenuTrack(null)}
+            >
               Close
             </button>
           </section>
@@ -1834,6 +2557,9 @@ export default function App() {
               posKey(cloud),
               String(e.currentTarget.currentTime),
             );
+            if (cloud && sessionVerified && cloudStateReady.current) {
+              pushCloudState(false, e.currentTarget.currentTime);
+            }
           }
         }}
         onTimeUpdate={(e) => {
@@ -1847,6 +2573,14 @@ export default function App() {
               posKey(cloud),
               String(e.currentTarget.currentTime),
             );
+            if (
+              cloud &&
+              sessionVerified &&
+              cloudStateReady.current &&
+              Date.now() - lastPosPushAt.current >= 5000
+            ) {
+              pushCloudState(false, e.currentTarget.currentTime);
+            }
           }
         }}
         onLoadedMetadata={(e) => {
@@ -1913,9 +2647,7 @@ export default function App() {
             onClick={() => go(0)}
             aria-label="STILL Home"
           >
-            <span className="ytm-brand-badge">
-              <Play fill="currentColor" />
-            </span>
+            <img className="ytm-brand-logo" src="/192.png" alt="" />
             <span className="ytm-brand-word">STILL</span>
           </button>
         </div>
@@ -1931,6 +2663,7 @@ export default function App() {
             }}
             onChange={(e) => {
               M("");
+              setSearchTab("library");
               if (page !== 1) P(1);
               Q(e.target.value);
             }}
@@ -2004,9 +2737,7 @@ export default function App() {
             <X />
           </button>
           <button className="ytm-brand" onClick={() => go(0)}>
-            <span className="ytm-brand-badge">
-              <Play fill="currentColor" />
-            </span>
+            <img className="ytm-brand-logo" src="/192.png" alt="" />
             <span className="ytm-brand-word">STILL</span>
           </button>
         </div>
@@ -2076,7 +2807,12 @@ export default function App() {
         </small>
       </aside>
 
-      <main className={sidebarCollapsed ? "collapsed" : ""}>
+      <main
+        className={
+          (sidebarCollapsed ? "collapsed " : "") +
+          (page === 3 && list ? "ytm-pl-view" : "")
+        }
+      >
         {page !== 0 && (
           <div className="ytm-page-header">
             <h1>{pages[page]}</h1>
@@ -2166,7 +2902,8 @@ export default function App() {
                             onPointerUp={stopHold}
                             onPointerCancel={stopHold}
                             onClick={() => {
-                              if (!suppress.current) play(x, speedDialTracks);
+                              if (!suppress.current)
+                                play(x, [x], "Speed dial mix");
                               suppress.current = false;
                             }}
                           >
@@ -2194,7 +2931,7 @@ export default function App() {
                             aria-label={"Song actions for " + x.title}
                             onClick={() => openActions(x)}
                           >
-                            •••
+                            <MoreVertical />
                           </button>
                         </div>
                       ))}
@@ -2209,7 +2946,11 @@ export default function App() {
                       className="pill ytm-outline-pill"
                       onClick={() =>
                         rows.length
-                          ? play(rows[0], rows)
+                          ? play(
+                              rows[0],
+                              rows,
+                              chip === "All" ? "Quick picks" : chip,
+                            )
                           : input.current?.click()
                       }
                     >
@@ -2241,34 +2982,114 @@ export default function App() {
                 value={q}
                 onChange={(e) => {
                   M("");
+                  setSearchTab("library");
                   Q(e.target.value);
                 }}
               />
             </div>
             {trimmedQ && (
-              <div className="ytm-search-meta">
-                <span>
-                  {matches.length
-                    ? `${matches.length} ${matches.length === 1 ? "match" : "matches"} in library`
-                    : searching
-                      ? "Searching MusicBrainz…"
-                      : external.length
-                        ? `${external.length} MusicBrainz results`
-                        : "No library matches"}
-                </span>
-                {cloud &&
-                  matches.length > 0 &&
-                  trimmedQ.length >= 2 &&
-                  !external.length && (
-                    <button
-                      className="pill ytm-outline-pill"
-                      disabled={searching}
-                      onClick={searchMusicBrainzNow}
-                    >
-                      {searching ? "Searching…" : "Also search MusicBrainz"}
-                    </button>
-                  )}
-              </div>
+              <>
+                <div className="ytm-search-tabs">
+                  <button
+                    className={searchTab === "library" ? "on" : ""}
+                    onClick={() => setSearchTab("library")}
+                  >
+                    LIBRARY {matches.length ? `(${matches.length})` : ""}
+                  </button>
+                  <button
+                    className={searchTab === "musicbrainz" ? "on" : ""}
+                    onClick={() => {
+                      setSearchTab("musicbrainz");
+                      if (!external.length && cloud) searchMusicBrainzNow();
+                    }}
+                  >
+                    MUSICBRAINZ{" "}
+                    {external.length ? `(${external.length})` : ""}
+                  </button>
+                </div>
+
+                <div className="ytm-search-meta">
+                  <span>
+                    {searchTab === "musicbrainz"
+                      ? searching
+                        ? "Searching MusicBrainz…"
+                        : external.length
+                          ? `${external.length} MusicBrainz results`
+                          : cloud
+                            ? "No MusicBrainz results"
+                            : "Sign in under Settings to search MusicBrainz"
+                      : matches.length
+                        ? `${matches.length} ${matches.length === 1 ? "match" : "matches"} in library`
+                        : searching
+                          ? "Searching MusicBrainz…"
+                          : external.length
+                            ? `${external.length} MusicBrainz results`
+                            : "No library matches"}
+                  </span>
+                </div>
+
+                {searchTab === "library" && matches.length > 0 && (
+                  <div className="ytm-top-result-wrap">
+                    <span className="ytm-section-kicker">Top result</span>
+                    <div className="ytm-top-result">
+                      <img
+                        src={cover(matches[0])}
+                        referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          e.currentTarget.src = "/dusk.jpg";
+                          markBadArt(matches[0].art);
+                        }}
+                        alt=""
+                      />
+                      <div className="ytm-top-result-body">
+                        <h3>{matches[0].title || "Untitled track"}</h3>
+                        <p>
+                          {[
+                            "Song",
+                            matches[0].artist || "Unknown artist",
+                            matches[0].album,
+                            matches[0].year,
+                            clock(matches[0].duration),
+                          ]
+                            .filter(Boolean)
+                            .join(" • ")}
+                        </p>
+                        <div className="ytm-top-result-actions">
+                          <button
+                            className="pill primary"
+                            onClick={() =>
+                              play(matches[0], [matches[0]], "Search")
+                            }
+                          >
+                            <Play fill="currentColor" /> Play
+                          </button>
+                          <button
+                            className="pill ytm-outline-pill"
+                            onClick={() =>
+                              startMix(matches[0], "Mix • " + matches[0].title)
+                            }
+                          >
+                            <Radio /> Start mix
+                          </button>
+                          <button
+                            className="pill ytm-outline-pill"
+                            onClick={() => playNext(matches[0])}
+                          >
+                            <ListStart /> Play next
+                          </button>
+                          <button
+                            className="ytm-top-more"
+                            aria-label={"More actions for " + matches[0].title}
+                            onClick={() => openActions(matches[0])}
+                          >
+                            <MoreVertical />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
           </>
         )}
@@ -2482,29 +3303,37 @@ export default function App() {
                       ? " · " + clock(activePlaylistTotalSec)
                       : ""}
                   </p>
-                  <div className="playlist-toolbar">
+                  <div className="playlist-toolbar ytm-pl-actions-row">
                     {rows.length > 0 && (
                       <>
                         <button
-                          className="pill primary"
-                          onClick={() => play(rows[0], rows)}
-                        >
-                          <Play fill="currentColor" /> Play
-                        </button>
-                        <button
-                          className="pill"
+                          className="ytm-circle-act"
+                          title="Shuffle"
+                          aria-label="Shuffle"
                           onClick={() => {
                             patch({ shuffle: true });
                             const idx = Math.floor(Math.random() * rows.length);
-                            play(rows[idx], rows);
+                            play(rows[idx], rows, "Playlist • " + list);
                           }}
                         >
-                          <Shuffle /> Shuffle
+                          <Shuffle />
+                        </button>
+                        <button
+                          className="ytm-pl-play-circle"
+                          title="Play playlist"
+                          aria-label="Play"
+                          onClick={() =>
+                            play(rows[0], rows, "Playlist • " + list)
+                          }
+                        >
+                          <Play fill="currentColor" />
                         </button>
                       </>
                     )}
                     <button
-                      className="pill"
+                      className="ytm-circle-act"
+                      title="Rename"
+                      aria-label="Rename"
                       onClick={() =>
                         setModal({
                           type: "renamePlaylist",
@@ -2514,15 +3343,17 @@ export default function App() {
                         })
                       }
                     >
-                      <Pencil /> Rename
+                      <Pencil />
                     </button>
                     <button
-                      className="pill danger"
+                      className="ytm-circle-act danger"
+                      title="Delete"
+                      aria-label="Delete"
                       onClick={() =>
                         setModal({ type: "deletePlaylist", name: list })
                       }
                     >
-                      <Trash2 /> Delete
+                      <Trash2 />
                     </button>
                   </div>
                 </div>
@@ -2549,6 +3380,8 @@ export default function App() {
                   onClick={() =>
                     api("logout", {})
                       .then(async () => {
+                        cloudStateReady.current = false;
+                        lastCloudUpdatedAt.current = "";
                         preloadRun.current?.abort.abort();
                         audioCache.current.clear();
                         localStorage.removeItem("still:signedIn");
@@ -2692,78 +3525,179 @@ export default function App() {
             )}
           </article>
         ) : (
-          <div className={page === 0 ? "ytm-home-grid" : "ytm-track-list"}>
-            {visibleRows.map((x, i) => {
-              const label = showGroupHeaders ? groupLabel(x) : "";
-              const showHeader = showGroupHeaders && label !== prevGroup;
-              if (showHeader) prevGroup = label;
-              return (
-                <div key={x.id}>
-                  {showHeader && <div className="group-head">{label}</div>}
-                  <div
-                    data-queue-id={page === 7 ? x.id : undefined}
-                    className={"row " + (s.id === x.id ? "row-active" : "")}
+          <>
+            {page === 7 && (
+              <div className="ytm-queue-meta-bar">
+                <div className="ytm-queue-from">
+                  <span>Playing from</span>
+                  <strong>{queueSource}</strong>
+                </div>
+                <div className="ytm-queue-meta-actions">
+                  <button
+                    className="pill ytm-save-queue-btn"
+                    disabled={!s.queue.length}
+                    onClick={() =>
+                      setModal({
+                        type: "createPlaylist",
+                        name: "",
+                        error: "",
+                        seedIds: s.queue,
+                      })
+                    }
                   >
-                    {page === 7 && grip(x.id)}
-                    <button
-                      className={"song " + (s.id === x.id ? "on" : "")}
-                      disabled={!!x.source || page === 5}
-                      onClick={() => play(x, rows)}
+                    <ListPlus /> Save
+                  </button>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={s.auto}
+                    aria-label="Auto-play"
+                    className={"ytm-switch-pill " + (s.auto ? "on" : "")}
+                    onClick={() => patch({ auto: !s.auto })}
+                  >
+                    <span>Auto-play</span>
+                    <span className={"ytm-switch " + (s.auto ? "on" : "")}>
+                      <span className="ytm-switch-track">
+                        <span className="ytm-switch-thumb" />
+                      </span>
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+            <div className={page === 0 ? "ytm-home-grid" : "ytm-track-list"}>
+              {visibleRows.map((x, i) => {
+                const label = showGroupHeaders ? groupLabel(x) : "";
+                const showHeader = showGroupHeaders && label !== prevGroup;
+                if (showHeader) prevGroup = label;
+                const liked = prefs.likes.includes(x.id);
+                return (
+                  <div key={x.id}>
+                    {showHeader && <div className="group-head">{label}</div>}
+                    <div
+                      data-queue-id={page === 7 ? x.id : undefined}
+                      className={"row " + (s.id === x.id ? "row-active" : "")}
                     >
-                      <span className="thumb-wrap">
-                        <img
-                          src={cover(x)}
-                          loading="lazy"
-                          decoding="async"
-                          referrerPolicy="no-referrer"
-                          onError={(e) => {
-                            e.currentTarget.src = "/dusk.jpg";
-                            markBadArt(x.art);
-                          }}
-                          alt=""
-                        />
-                        {!x.source && page !== 5 && (
-                          <span className="thumb-play" aria-hidden="true">
-                            <Play fill="currentColor" />
-                          </span>
-                        )}
-                      </span>
-                      <span>
-                        {x.title || "Untitled track"}
-                        <small>{x.artist || "Unknown artist"}</small>
-                      </span>
-                    </button>
-                    <span className="album">{x.album}</span>
-                    {page === 5 ? (
-                      "#" + x.id + " · " + x.status
-                    ) : x.source ? (
+                      {page === 7 && grip(x.id)}
                       <button
-                        className="pill"
-                        onClick={() =>
-                          cloud
-                            ? api("request", x)
-                                .then(() => go(5))
-                                .catch((e) =>
-                                  M(e instanceof Error ? e.message : String(e)),
-                                )
-                            : go(6)
-                        }
+                        className={"song " + (s.id === x.id ? "on" : "")}
+                        disabled={!!x.source || page === 5}
+                        onClick={() => {
+                          if (page === 3 && list)
+                            play(x, rows, "Playlist • " + list);
+                          else if (page === 7) play(x, rows, queueSource);
+                          else if (page === 0)
+                            play(
+                              x,
+                              [x],
+                              chip === "All" ? "Quick picks" : chip,
+                            );
+                          else if (page === 1) play(x, [x], "Search");
+                          else if (page === 2) play(x, [x], "Library");
+                          else if (page === 4) play(x, [x], "History");
+                          else play(x, [x]);
+                        }}
                       >
-                        MusicBrainz · Request
+                        <span className="thumb-wrap">
+                          <img
+                            src={cover(x)}
+                            loading="lazy"
+                            decoding="async"
+                            referrerPolicy="no-referrer"
+                            onError={(e) => {
+                              e.currentTarget.src = "/dusk.jpg";
+                              markBadArt(x.art);
+                            }}
+                            alt=""
+                          />
+                          {!x.source && page !== 5 && (
+                            <span className="thumb-play" aria-hidden="true">
+                              <Play fill="currentColor" />
+                            </span>
+                          )}
+                        </span>
+                        <span>
+                          {x.title || "Untitled track"}
+                          <small>{x.artist || "Unknown artist"}</small>
+                        </span>
                       </button>
-                    ) : (
-                      <>
-                        <div className="row-actions">
-                          <button
-                            title="Rate or manage song"
-                            aria-label={"Song actions for " + x.title}
-                            onClick={() => openActions(x)}
-                          >
-                            •••
-                          </button>
-                          {page === 7 || page === 3 ? (
-                            <>
-                              {page === 3 && (
+                      <span className="album">{x.album}</span>
+                      {page === 5 ? (
+                        "#" + x.id + " · " + x.status
+                      ) : x.source ? (
+                        <button
+                          className="pill"
+                          onClick={() =>
+                            cloud
+                              ? api("request", x)
+                                  .then(() => go(5))
+                                  .catch((e) =>
+                                    M(
+                                      e instanceof Error
+                                        ? e.message
+                                        : String(e),
+                                    ),
+                                  )
+                              : go(6)
+                          }
+                        >
+                          MusicBrainz · Request
+                        </button>
+                      ) : (
+                        <>
+                          <div className="row-actions">
+                            {page === 7 || page === 3 ? (
+                              <>
+                                {page === 3 && (
+                                  <button
+                                    title="Play next"
+                                    aria-label={
+                                      "Play " + (x.title || "track") + " next"
+                                    }
+                                    onClick={() => playNext(x)}
+                                  >
+                                    <ListStart />
+                                  </button>
+                                )}
+                                <button
+                                  title="Move up"
+                                  aria-label={
+                                    "Move " + (x.title || "track") + " up"
+                                  }
+                                  disabled={!i}
+                                  onClick={() => move(i, -1)}
+                                >
+                                  <ArrowUp />
+                                </button>
+                                <button
+                                  title="Move down"
+                                  aria-label={
+                                    "Move " + (x.title || "track") + " down"
+                                  }
+                                  disabled={i === rows.length - 1}
+                                  onClick={() => move(i, 1)}
+                                >
+                                  <ArrowDown />
+                                </button>
+                                <button
+                                  title={
+                                    page === 7
+                                      ? "Remove from queue"
+                                      : "Remove from playlist"
+                                  }
+                                  aria-label={
+                                    (page === 7
+                                      ? "Remove from queue: "
+                                      : "Remove from playlist: ") +
+                                    (x.title || "track")
+                                  }
+                                  onClick={() => move(i, 0)}
+                                >
+                                  <X />
+                                </button>
+                              </>
+                            ) : (
+                              <>
                                 <button
                                   title="Play next"
                                   aria-label={
@@ -2773,109 +3707,108 @@ export default function App() {
                                 >
                                   <ListStart />
                                 </button>
-                              )}
-                              <button
-                                title="Move up"
-                                aria-label={
-                                  "Move " + (x.title || "track") + " up"
-                                }
-                                disabled={!i}
-                                onClick={() => move(i, -1)}
-                              >
-                                <ArrowUp />
-                              </button>
-                              <button
-                                title="Move down"
-                                aria-label={
-                                  "Move " + (x.title || "track") + " down"
-                                }
-                                disabled={i === rows.length - 1}
-                                onClick={() => move(i, 1)}
-                              >
-                                <ArrowDown />
-                              </button>
-                              <button
-                                title={
-                                  page === 7
-                                    ? "Remove from queue"
-                                    : "Remove from playlist"
-                                }
-                                aria-label={
-                                  (page === 7
-                                    ? "Remove from queue: "
-                                    : "Remove from playlist: ") +
-                                  (x.title || "track")
-                                }
-                                onClick={() => move(i, 0)}
-                              >
-                                <X />
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              <button
-                                title="Play next"
-                                aria-label={
-                                  "Play " + (x.title || "track") + " next"
-                                }
-                                onClick={() => playNext(x)}
-                              >
-                                <ListStart />
-                              </button>
-                              <button
-                                title="Add to queue"
-                                aria-label={
-                                  "Add " + (x.title || "track") + " to queue"
-                                }
-                                onClick={() => {
-                                  patch({
-                                    queue: Array.from(
-                                      new Set([...s.queue, x.id]),
-                                    ),
-                                  });
-                                  M(
-                                    'Added "' +
-                                      (x.title || "track") +
-                                      '" to queue.',
-                                  );
-                                }}
-                              >
-                                <ListEnd />
-                              </button>
-                              <button
-                                title="Add to playlist"
-                                aria-label={
-                                  "Add " + (x.title || "track") + " to playlist"
-                                }
-                                onClick={() =>
-                                  setModal({
-                                    type: "addToPlaylist",
-                                    track: x,
-                                    newName: "",
-                                    error: "",
-                                  })
-                                }
-                              >
-                                <Plus />
-                              </button>
-                              <button
-                                title="Edit"
-                                aria-label={"Edit " + (x.title || "track")}
-                                onClick={() => openEditModal(x)}
-                              >
-                                <Pencil />
-                              </button>
-                            </>
-                          )}
-                        </div>
-                        <small className="dur">{clock(x.duration)}</small>
-                      </>
-                    )}
+                                <button
+                                  className={liked ? "on" : ""}
+                                  title={liked ? "Undo like" : "Like song"}
+                                  aria-label={
+                                    (liked ? "Undo like " : "Like ") +
+                                    (x.title || "track")
+                                  }
+                                  aria-pressed={liked}
+                                  onClick={() => rate(x.id, "likes")}
+                                >
+                                  <ThumbsUp />
+                                </button>
+                              </>
+                            )}
+                            <button
+                              title="Rate or manage song"
+                              aria-label={"Song actions for " + x.title}
+                              onClick={() => openActions(x)}
+                            >
+                              <MoreVertical />
+                            </button>
+                          </div>
+                          <small className="dur">{clock(x.duration)}</small>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            {page === 7 && renderAutomixSection(false)}
+            {page === 0 && chip === "All" && homeMixes.length > 0 && (
+              <section className="ytm-home-mixes">
+                <div className="ytm-shelf-head">
+                  <h2>Mixes for you</h2>
+                  <div className="ytm-shelf-actions">
+                    <button className="ytm-link-btn" onClick={() => go(3)}>
+                      All playlists <ChevronRight />
+                    </button>
                   </div>
                 </div>
-              );
-            })}
-          </div>
+                <div className="ytm-shelf-cards">
+                  {homeMixes.map((mix) => {
+                    const cardThumbs = mix.items.slice(0, 4);
+                    return (
+                      <div className="ytm-mix-card" key={mix.id}>
+                        <button
+                          type="button"
+                          className="ytm-mix-cover"
+                          onClick={() => {
+                            if (mix.playlistName) {
+                              D(40);
+                              L(mix.playlistName);
+                              go(3);
+                            } else {
+                              play(mix.items[0], mix.items, mix.title);
+                            }
+                          }}
+                        >
+                          {cardThumbs.length >= 4 ? (
+                            <div className="ytm-collage">
+                              {cardThumbs.map((tr) => (
+                                <img
+                                  key={tr.id}
+                                  src={cover(tr)}
+                                  loading="lazy"
+                                  decoding="async"
+                                  referrerPolicy="no-referrer"
+                                  onError={(e) => {
+                                    e.currentTarget.src = "/dusk.jpg";
+                                    markBadArt(tr.art);
+                                  }}
+                                  alt=""
+                                />
+                              ))}
+                            </div>
+                          ) : (
+                            <img
+                              src={cover(mix.items[0])}
+                              loading="lazy"
+                              decoding="async"
+                              referrerPolicy="no-referrer"
+                              onError={(e) => {
+                                e.currentTarget.src = "/dusk.jpg";
+                                markBadArt(mix.items[0]?.art);
+                              }}
+                              alt=""
+                            />
+                          )}
+                          <span className="ytm-dial-play">
+                            <Play fill="currentColor" />
+                          </span>
+                        </button>
+                        <strong>{mix.title}</strong>
+                        <small>{mix.subtitle}</small>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+          </>
         )}
 
         {canPaginate && rows.length > limit && (
@@ -2925,51 +3858,172 @@ export default function App() {
               </div>
               <div className="ytm-full-queue-col">
                 <div className="ytm-full-tabs">
-                  <span className="on">UP NEXT</span>
-                  <small>
-                    {upNextRows.length}{" "}
-                    {upNextRows.length === 1 ? "track" : "tracks"}
-                  </small>
+                  <button
+                    type="button"
+                    className={playerTab === "upnext" ? "on" : ""}
+                    onClick={() => setPlayerTab("upnext")}
+                  >
+                    UP NEXT
+                  </button>
+                  <button
+                    type="button"
+                    className={playerTab === "related" ? "on" : ""}
+                    onClick={() => setPlayerTab("related")}
+                  >
+                    RELATED
+                  </button>
                 </div>
-                <div className="ytm-full-queue-list">
-                  {upNextRows.length ? (
-                    upNextRows.map((qx) => (
-                      <div
-                        className="queue-drag-row"
-                        data-queue-id={qx.id}
-                        key={qx.id}
-                      >
-                        {grip(qx.id)}
-                        <button
-                          key={qx.id}
-                          className={
-                            "ytm-upnext-row " + (qx.id === s.id ? "active" : "")
-                          }
-                          onClick={() => play(qx, upNextRows)}
-                        >
-                          <img
-                            src={cover(qx)}
-                            referrerPolicy="no-referrer"
-                            onError={(e) => {
-                              e.currentTarget.src = "/dusk.jpg";
-                              markBadArt(qx.art);
-                            }}
-                            alt=""
-                          />
-                          <span className="ytm-upnext-meta">
-                            <strong>{qx.title || "Untitled track"}</strong>
-                            <small>{qx.artist || "Unknown artist"}</small>
-                          </span>
-                          <span className="ytm-upnext-dur">
-                            {clock(qx.duration)}
-                          </span>
-                        </button>
+
+                {playerTab === "upnext" ? (
+                  <>
+                    <div className="ytm-queue-meta-bar">
+                      <div className="ytm-queue-from">
+                        <span>Playing from</span>
+                        <strong>{queueSource}</strong>
                       </div>
-                    ))
-                  ) : (
-                    <p className="ytm-upnext-empty">No tracks in queue yet.</p>
-                  )}
-                </div>
+                      <button
+                        type="button"
+                        className="pill ytm-save-queue-btn"
+                        disabled={!s.queue.length}
+                        onClick={() =>
+                          setModal({
+                            type: "createPlaylist",
+                            name: "",
+                            error: "",
+                            seedIds: s.queue,
+                          })
+                        }
+                      >
+                        <ListPlus /> Save
+                      </button>
+                    </div>
+                    <div className="ytm-full-queue-list">
+                      <div id="contents" className="ytm-manual-queue-list">
+                        {upNextRows.length ? (
+                          upNextRows.map((qx) => (
+                            <div
+                              className="queue-drag-row"
+                              data-queue-id={qx.id}
+                              key={qx.id}
+                            >
+                              {grip(qx.id)}
+                              <button
+                                className={
+                                  "ytm-upnext-row " +
+                                  (qx.id === s.id ? "active" : "")
+                                }
+                                onClick={() => play(qx, upNextRows, queueSource)}
+                              >
+                                <span className="thumb-wrap">
+                                  <img
+                                    src={cover(qx)}
+                                    referrerPolicy="no-referrer"
+                                    onError={(e) => {
+                                      e.currentTarget.src = "/dusk.jpg";
+                                      markBadArt(qx.art);
+                                    }}
+                                    alt=""
+                                  />
+                                  <span
+                                    className="thumb-play"
+                                    aria-hidden="true"
+                                  >
+                                    <Play fill="currentColor" />
+                                  </span>
+                                </span>
+                                <span className="ytm-upnext-meta">
+                                  <strong>{qx.title || "Untitled track"}</strong>
+                                  <small>{qx.artist || "Unknown artist"}</small>
+                                </span>
+                                <span className="ytm-upnext-dur">
+                                  {clock(qx.duration)}
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                className="ytm-queue-row-more"
+                                aria-label={"Song actions for " + qx.title}
+                                onClick={() => openActions(qx)}
+                              >
+                                <MoreVertical />
+                              </button>
+                            </div>
+                          ))
+                        ) : (
+                          <p className="ytm-upnext-empty">
+                            No tracks in queue yet.
+                          </p>
+                        )}
+                      </div>
+                      {renderAutomixSection(true)}
+                    </div>
+                  </>
+                ) : (
+                  <div className="ytm-full-queue-list">
+                    <div className="ytm-related-head">
+                      <span>
+                        {t ? "You might also like after " + t.title : "Related tracks"}
+                      </span>
+                    </div>
+                    {relatedTracks.length ? (
+                      relatedTracks.map((rx) => (
+                        <div className="ytm-automix-row" key={rx.id}>
+                          <button
+                            type="button"
+                            className="ytm-upnext-row"
+                            onClick={() => startMix(rx, "Mix • " + rx.title)}
+                          >
+                            <span className="thumb-wrap">
+                              <img
+                                src={cover(rx)}
+                                referrerPolicy="no-referrer"
+                                onError={(e) => {
+                                  e.currentTarget.src = "/dusk.jpg";
+                                  markBadArt(rx.art);
+                                }}
+                                alt=""
+                              />
+                              <span className="thumb-play" aria-hidden="true">
+                                <Play fill="currentColor" />
+                              </span>
+                            </span>
+                            <span className="ytm-upnext-meta">
+                              <strong>{rx.title || "Untitled track"}</strong>
+                              <small>
+                                {[rx.artist || "Unknown artist", rx.genre]
+                                  .filter(Boolean)
+                                  .join(" • ")}
+                              </small>
+                            </span>
+                            <span className="ytm-upnext-dur">
+                              {clock(rx.duration)}
+                            </span>
+                          </button>
+                          <div className="ytm-automix-acts">
+                            <button
+                              type="button"
+                              title="Play next"
+                              onClick={() => playNext(rx)}
+                            >
+                              <ListStart />
+                            </button>
+                            <button
+                              type="button"
+                              title="More actions"
+                              onClick={() => openActions(rx)}
+                            >
+                              <MoreVertical />
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="ytm-upnext-empty">
+                        No related tracks available yet.
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -3036,53 +4090,66 @@ export default function App() {
               </span>
             </button>
             {t && (
-              <button
-                className="ytm-bar-add"
-                title="Add current track to playlist"
-                aria-label="Add current track to playlist"
-                onClick={() =>
-                  setModal({
-                    type: "addToPlaylist",
-                    track: t,
-                    newName: "",
-                    error: "",
-                  })
-                }
-              >
-                <Plus />
-              </button>
+              <div className="ytm-bar-feedback">
+                <button
+                  type="button"
+                  className={prefs.likes.includes(t.id) ? "on" : ""}
+                  title={prefs.likes.includes(t.id) ? "Undo like" : "Like"}
+                  aria-label="Like"
+                  aria-pressed={prefs.likes.includes(t.id)}
+                  onClick={() => rate(t.id, "likes")}
+                >
+                  <ThumbsUp />
+                </button>
+                <button
+                  type="button"
+                  className={prefs.dislikes.includes(t.id) ? "on" : ""}
+                  title={
+                    prefs.dislikes.includes(t.id) ? "Undo dislike" : "Dislike"
+                  }
+                  aria-label="Dislike"
+                  aria-pressed={prefs.dislikes.includes(t.id)}
+                  onClick={() => rate(t.id, "dislikes")}
+                >
+                  <ThumbsDown />
+                </button>
+                <button
+                  type="button"
+                  title="More actions"
+                  aria-label="More actions"
+                  onClick={() => openActions(t)}
+                >
+                  <MoreVertical />
+                </button>
+              </div>
             )}
           </div>
 
           <div className="tools">
-            <button
-              className="auto-btn"
-              aria-pressed={s.auto}
-              onClick={() => patch({ auto: !s.auto })}
-            >
-              Autoplay{" "}
-              <b className={s.auto ? "on" : ""}>{s.auto ? "On" : "Off"}</b>
-            </button>
-            <button
-              className="mute-btn"
-              title={s.volume === 0 ? "Unmute" : "Mute"}
-              aria-label={s.volume === 0 ? "Unmute" : "Mute"}
-              onClick={() =>
-                patch({
-                  volume: s.volume === 0 ? lastVol.current || 0.8 : 0,
-                })
-              }
-            >
-              {s.volume === 0 ? <VolumeX /> : <Volume2 />}
-            </button>
-            <input
-              type="range"
-              aria-label="Volume"
-              step=".01"
-              max="1"
-              value={s.volume}
-              onChange={(e) => patch({ volume: +e.target.value })}
-            />
+            <div className="ytm-vol-wrap">
+              <button
+                className="mute-btn"
+                title={s.volume === 0 ? "Unmute" : "Mute"}
+                aria-label={s.volume === 0 ? "Unmute" : "Mute"}
+                onClick={() =>
+                  patch({
+                    volume: s.volume === 0 ? lastVol.current || 0.8 : 0,
+                  })
+                }
+              >
+                {s.volume === 0 ? <VolumeX /> : <Volume2 />}
+              </button>
+              <input
+                type="range"
+                aria-label="Volume"
+                step=".01"
+                max="1"
+                value={s.volume}
+                onChange={(e) => patch({ volume: +e.target.value })}
+              />
+            </div>
+            {repeatBtn}
+            {shuffleBtn}
             <button
               title="Queue"
               aria-label="Queue"
@@ -3339,7 +4406,7 @@ export default function App() {
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const err = createPlaylist(modal.name);
+                  const err = createPlaylist(modal.name, modal.seedIds);
                   if (err) setModal({ ...modal, error: err });
                   else setModal(null);
                 }}

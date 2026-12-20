@@ -21,6 +21,88 @@ const refreshLocks = new Map<
 const knownTracks = new Map<string, number>();
 const trackSummaryCols =
   "id,title,artist,album,year,genre,duration,created_at" as const;
+const userStateCols =
+  "app_state,prefs,position,queue_source,updated_at" as const;
+
+function stripLocalIds(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((x) => String(x || ""))
+    .filter((id) => id && !id.startsWith("local:"))
+    .slice(0, 500);
+}
+
+function sanitizeUserStateBody(body: Record<string, unknown>, userId: string) {
+  const rawApp =
+    body.app_state && typeof body.app_state === "object"
+      ? (body.app_state as Record<string, unknown>)
+      : {};
+  const rawLists =
+    rawApp.lists && typeof rawApp.lists === "object"
+      ? (rawApp.lists as Record<string, unknown>)
+      : {};
+  const lists: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(rawLists)) {
+    const name = k.trim();
+    if (!name || name === "__proto__" || name === "constructor" || name === "prototype")
+      continue;
+    lists[name] = stripLocalIds(v);
+  }
+  const rawId = typeof rawApp.id === "string" ? rawApp.id : "";
+  const app_state = {
+    id: rawId && !rawId.startsWith("local:") ? rawId : "",
+    queue: stripLocalIds(rawApp.queue),
+    history: stripLocalIds(rawApp.history).slice(0, 200),
+    lists,
+    auto: typeof rawApp.auto === "boolean" ? rawApp.auto : true,
+    repeat:
+      typeof rawApp.repeat === "number" && [0, 1, 2].includes(rawApp.repeat)
+        ? rawApp.repeat
+        : 0,
+    shuffle: typeof rawApp.shuffle === "boolean" ? rawApp.shuffle : false,
+    volume:
+      typeof rawApp.volume === "number" && Number.isFinite(rawApp.volume)
+        ? Math.min(1, Math.max(0, rawApp.volume))
+        : 0.8,
+  };
+  const rawPrefs =
+    body.prefs && typeof body.prefs === "object"
+      ? (body.prefs as Record<string, unknown>)
+      : {};
+  const rawCounts =
+    rawPrefs.counts && typeof rawPrefs.counts === "object"
+      ? (rawPrefs.counts as Record<string, unknown>)
+      : {};
+  const counts: Record<string, number> = {};
+  for (const [k, v] of Object.entries(rawCounts)) {
+    if (!k || k.startsWith("local:")) continue;
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) counts[k] = Math.floor(n);
+  }
+  const prefs = {
+    likes: stripLocalIds(rawPrefs.likes),
+    dislikes: stripLocalIds(rawPrefs.dislikes),
+    counts,
+    pins: stripLocalIds(rawPrefs.pins).slice(0, 12),
+    hidden: stripLocalIds(rawPrefs.hidden),
+    avoid: stripLocalIds(rawPrefs.avoid),
+  };
+  const rawPos = Number(body.position);
+  const position =
+    Number.isFinite(rawPos) && rawPos >= 0 ? rawPos : 0;
+  const queue_source =
+    typeof body.queue_source === "string" && body.queue_source.trim()
+      ? body.queue_source.trim().slice(0, 120)
+      : "Auto-play mix";
+  return {
+    user_id: userId,
+    app_state,
+    prefs,
+    position,
+    queue_source,
+    updated_at: new Date().toISOString(),
+  };
+}
 
 function rememberTrackIds(ids: string[]) {
   const exp = Date.now() + 300_000;
@@ -166,18 +248,25 @@ async function handle(r: Request) {
   if (p.has("init")) {
     if (!ok || !db) {
       return Response.json(
-        { signedIn: false, tracks: [] },
+        { signedIn: false, tracks: [], userState: null },
         { headers: { "Cache-Control": "private, no-store" } },
       );
     }
-    const { data, error } = await db
-      .from("tracks")
-      .select(trackSummaryCols)
-      .order("created_at", { ascending: false })
-      .order("id")
-      .range(0, 499);
-    if (error) return fail("Library unavailable", 503);
-    const rows = data || [];
+    const [tracksRes, stateRes] = await Promise.all([
+      db
+        .from("tracks")
+        .select(trackSummaryCols)
+        .order("created_at", { ascending: false })
+        .order("id")
+        .range(0, 499),
+      db
+        .from("user_state")
+        .select(userStateCols)
+        .eq("user_id", env.OWNER_ID)
+        .maybeSingle(),
+    ]);
+    if (tracksRes.error) return fail("Library unavailable", 503);
+    const rows = tracksRes.data || [];
     rememberTrackIds(rows.map((x) => String(x.id)));
     return Response.json(
       {
@@ -185,11 +274,40 @@ async function handle(r: Request) {
         tracks: rows.map((row) =>
           toTrackSummary(row as Record<string, unknown>),
         ),
+        userState: stateRes.error ? null : stateRes.data || null,
       },
       { headers: { "Cache-Control": "private, no-store" } },
     );
   }
   if (!ok || !db) return fail("Sign in under Settings", 401);
+  if (p.has("state")) {
+    if (post) {
+      const payload = sanitizeUserStateBody(
+        b as Record<string, unknown>,
+        env.OWNER_ID,
+      );
+      const { data, error } = await db
+        .from("user_state")
+        .upsert(payload, { onConflict: "user_id" })
+        .select("updated_at")
+        .single();
+      if (error) return fail("State sync failed", 503);
+      return Response.json(
+        { ok: true, updated_at: data?.updated_at || payload.updated_at },
+        { headers: { "Cache-Control": "private, no-store" } },
+      );
+    }
+    const { data, error } = await db
+      .from("user_state")
+      .select(userStateCols)
+      .eq("user_id", env.OWNER_ID)
+      .maybeSingle();
+    if (error) return fail("State unavailable", 503);
+    return Response.json(
+      { userState: data || null },
+      { headers: { "Cache-Control": "private, no-store" } },
+    );
+  }
   if (uploading) return upload(r);
   if (post && p.has("scan")) {
     const scanned = await runDriveScanOnce();

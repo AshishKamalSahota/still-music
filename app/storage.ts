@@ -23,7 +23,9 @@ export function adapter(
       if (range && !/^bytes=\d*-\d*$/.test(range))
         return new Response(null, { status: 416 });
       const hit = recent.get(id);
-      if (hit && hit.until > Date.now() && range?.startsWith("bytes=0-")) {
+      if (hit && hit.until <= Date.now()) {
+        recent.delete(id);
+      } else if (hit && range?.startsWith("bytes=0-")) {
         const end = Number(range.slice(8) || Infinity);
         const length = Math.min(end + 1, hit.bytes.byteLength);
         return new Response(hit.bytes.slice(0, length), {

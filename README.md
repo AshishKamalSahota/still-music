@@ -16,3 +16,5 @@ Choose Add music, then play a row. Click the player title to expand it. The penc
 Direct children of one folder only. Audio import reads whole files into memory. Cloud rows load in batches into browser memory. Requests show the newest 50. Playlist, queue and history remain device-local even after sign-out. No push notifications. Catalogue requests require sign-in. Artwork links may be missing or inaccurate. No licensed third-party download provider is configured. Only the optional authorized inbox can supply missing audio automatically. No public deployment has been made.
 
 The generated landscape and icons are bundled. Regenerate with art.py using Pillow if desired.
+
+#test

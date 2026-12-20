@@ -1,0 +1,14 @@
+begin;
+revoke all on public.tracks, public.requests from anon, authenticated;
+grant select on public.tracks,public.requests to authenticated;
+grant update(title,artist,album,genre,year,art,corrected) on public.tracks to authenticated;
+grant insert(title,artist,album,source) on public.requests to authenticated;
+create role still_worker login;
+grant usage on schema public to still_worker;
+grant select,insert,delete on public.tracks to still_worker;
+grant select,update(status) on public.requests to still_worker;
+create policy worker_tracks on public.tracks to still_worker using(true) with check(true);
+create policy worker_requests on public.requests to still_worker using(true) with check(true);
+create policy owner_tracks on public.tracks to authenticated using ((select auth.uid())='OWNER_UUID'::uuid);
+create policy owner_requests on public.requests to authenticated using ((select auth.uid())='OWNER_UUID'::uuid);
+commit;

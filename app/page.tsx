@@ -1,0 +1,3449 @@
+"use client";
+import {
+  useState,
+  useEffect,
+  useRef,
+  useMemo,
+  type CSSProperties,
+} from "react";
+import { get, set, del, keys } from "idb-keyval";
+import { searchLibrary } from "./search";
+import {
+  House,
+  Search,
+  Library,
+  ListMusic,
+  History,
+  Inbox,
+  Settings,
+  Plus,
+  Play,
+  Pause,
+  SkipForward,
+  SkipBack,
+  Repeat,
+  Repeat1,
+  Shuffle,
+  Volume2,
+  VolumeX,
+  ListStart,
+  ListEnd,
+  Music2,
+  X,
+  ArrowUp,
+  ArrowDown,
+  ArrowLeft,
+  Pencil,
+  Trash2,
+  Check,
+  Loader2,
+  FolderOpen,
+  Menu,
+  ChevronRight,
+  ChevronUp,
+  ChevronDown,
+  RefreshCw,
+} from "lucide-react";
+
+type Track = {
+  id: string;
+  title: string;
+  artist: string;
+  album?: string;
+  year?: string;
+  genre?: string;
+  art?: string;
+  duration?: number;
+  status?: string;
+  source?: string;
+};
+
+type AppState = {
+  queue: string[];
+  history: string[];
+  lists: Record<string, string[]>;
+  id: string;
+  volume: number;
+  auto: boolean;
+  shuffle: boolean;
+  repeat: number;
+};
+
+type ModalState =
+  | {
+      type: "editTrack";
+      track: Track;
+      title: string;
+      artist: string;
+      album: string;
+      genre: string;
+      year: string;
+      art: string;
+      clearArt: boolean;
+      error: string;
+      saving: boolean;
+    }
+  | {
+      type: "addToPlaylist";
+      track: Track;
+      newName: string;
+      error: string;
+    }
+  | {
+      type: "createPlaylist";
+      name: string;
+      error: string;
+    }
+  | {
+      type: "renamePlaylist";
+      oldName: string;
+      newName: string;
+      error: string;
+    }
+  | {
+      type: "deletePlaylist";
+      name: string;
+    }
+  | null;
+
+const pages = [
+  "Home",
+  "Search",
+  "Your Library",
+  "Playlists",
+  "Recently Played",
+  "Song Requests",
+  "Settings",
+  "Queue",
+];
+const slugs = [
+  "home",
+  "search",
+  "library",
+  "playlists",
+  "recent",
+  "requests",
+  "settings",
+  "queue",
+] as const;
+const icons = [House, Search, Library, ListMusic, History, Inbox, Settings];
+const sortOptions = [
+  { value: "Newest", label: "Newest" },
+  { value: "artist", label: "Artist" },
+  { value: "album", label: "Album" },
+  { value: "genre", label: "Genre" },
+  { value: "title", label: "Title" },
+] as const;
+const allowedExts = new Set(["mp3", "wav", "m4a", "aac", "flac"]);
+const MAX_TRACK_BLOB_BYTES = 80 * 1024 * 1024;
+const MAX_AUDIO_CACHE_TRACKS = 12;
+const MAX_AUDIO_CACHE_BYTES = 220 * 1024 * 1024;
+
+const initial: AppState = {
+  queue: [],
+  history: [],
+  lists: {},
+  id: "",
+  volume: 0.8,
+  auto: true,
+  shuffle: false,
+  repeat: 0,
+};
+
+const clock = (n = 0) => {
+  const safe = Number.isFinite(n) && n > 0 ? n : 0;
+  return (
+    Math.floor(safe / 60) + ":" + String(Math.floor(safe % 60)).padStart(2, "0")
+  );
+};
+
+function pageFromHash(hash: string) {
+  const key = hash.replace(/^#/, "").toLowerCase();
+  const idx = slugs.indexOf(key as (typeof slugs)[number]);
+  return idx >= 0 ? idx : 0;
+}
+
+function safeJson<T>(raw: string | null): T | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function readState(isCloud: boolean): AppState {
+  const key = isCloud ? "still:cloud" : "still";
+  const saved = safeJson<Partial<AppState>>(localStorage.getItem(key));
+  const prefs = safeJson<Partial<AppState>>(
+    localStorage.getItem("still:prefs"),
+  );
+  return {
+    ...initial,
+    ...(saved || {}),
+    ...(prefs
+      ? {
+          volume:
+            typeof prefs.volume === "number" ? prefs.volume : initial.volume,
+          auto: typeof prefs.auto === "boolean" ? prefs.auto : initial.auto,
+          shuffle:
+            typeof prefs.shuffle === "boolean"
+              ? prefs.shuffle
+              : initial.shuffle,
+          repeat:
+            typeof prefs.repeat === "number" ? prefs.repeat : initial.repeat,
+        }
+      : {}),
+    queue: Array.isArray(saved?.queue) ? saved.queue : [],
+    history: Array.isArray(saved?.history) ? saved.history : [],
+    lists: saved?.lists && typeof saved.lists === "object" ? saved.lists : {},
+    id: typeof saved?.id === "string" ? saved.id : "",
+  };
+}
+
+function posKey(isCloud: boolean) {
+  return isCloud ? "still:cloud:position" : "position";
+}
+
+function isValidPlaylistName(name: string) {
+  return !!name && !(name in Object.prototype);
+}
+
+function isValidHttpsUrl(raw: string) {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" && !!parsed.hostname;
+  } catch {
+    return false;
+  }
+}
+
+async function api(action: string, data?: unknown, signal?: AbortSignal) {
+  const r = await fetch(
+    "/api?" + action,
+    data
+      ? {
+          method: "POST",
+          body: JSON.stringify(data),
+          headers: { "Content-Type": "application/json" },
+          signal,
+        }
+      : { signal },
+  );
+  if (!r.ok) {
+    const text = (await r.text()) || "Connection failed";
+    const err = new Error(text) as Error & { status?: number };
+    err.status = r.status;
+    throw err;
+  }
+  return r.json();
+}
+
+export default function App() {
+  const [s, S] = useState<AppState>(initial),
+    [localTracks, setLocalTracks] = useState<Track[]>([]),
+    [cloudTracks, setCloudTracks] = useState<Track[]>([]),
+    [showLocal, setShowLocal] = useState(false),
+    [page, P] = useState(0),
+    [q, Q] = useState(""),
+    [list, L] = useState(""),
+    [sort, B] = useState("Newest"),
+    [limit, D] = useState(40),
+    [chip, setChip] = useState("All");
+  const [ready, R] = useState(false),
+    [cloud, C] = useState(false),
+    [sessionVerified, setSessionVerified] = useState(false),
+    [msg, M] = useState(""),
+    [playing, A] = useState(false),
+    [buffering, setBuffering] = useState(false),
+    [playTrigger, setPlayTrigger] = useState(0),
+    [searching, setSearching] = useState(false),
+    [signingIn, setSigningIn] = useState(false),
+    [syncing, setSyncing] = useState(false),
+    [full, F] = useState(false),
+    [menu, N] = useState(false),
+    [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [time, H] = useState(0),
+    [duration, U] = useState(0),
+    [external, E] = useState<Track[]>([]),
+    [requests, J] = useState<Track[]>([]),
+    [badArt, setBadArt] = useState<Record<string, true>>({}),
+    [modal, setModal] = useState<ModalState>(null);
+
+  const audio = useRef<HTMLAudioElement>(null),
+    input = useRef<HTMLInputElement>(null),
+    searchInputRef = useRef<HTMLInputElement>(null),
+    resume = useRef(false),
+    pendingSeek = useRef<number | null>(null),
+    restoredPos = useRef(0),
+    lastVol = useRef(0.8),
+    prevPage = useRef(0),
+    pageRef = useRef(0),
+    tracksRef = useRef<Track[]>([]);
+
+  const tracks = useMemo(
+    () =>
+      cloud
+        ? showLocal
+          ? [...localTracks, ...cloudTracks]
+          : cloudTracks
+        : localTracks,
+    [cloud, showLocal, localTracks, cloudTracks],
+  );
+  tracksRef.current = tracks;
+  pageRef.current = page;
+
+  const t = tracks.find((x) => x.id === s.id);
+
+  function cover(x?: Track) {
+    return x?.art && !badArt[x.art] ? x.art : "/dusk.jpg";
+  }
+
+  function markBadArt(src?: string) {
+    if (!src || src === "/dusk.jpg") return;
+    setBadArt((old) => (old[src] ? old : { ...old, [src]: true }));
+  }
+
+  function patch(v: Partial<AppState>) {
+    S((old) => ({ ...old, ...v }));
+  }
+
+  function go(i: number, push = true, nextList?: string) {
+    if (i === 7 && pageRef.current !== 7) prevPage.current = pageRef.current;
+    P(i);
+    if (i !== 1) Q("");
+    L(nextList ?? "");
+    D(40);
+    N(false);
+    F(false);
+    M("");
+    if (push && typeof window !== "undefined") {
+      const targetHash = "#" + slugs[i];
+      if (window.location.hash !== targetHash) {
+        history.pushState(null, "", targetHash);
+      }
+    }
+  }
+
+  function toggleQueue() {
+    if (page === 7) go(prevPage.current === 7 ? 0 : prevPage.current);
+    else go(7);
+  }
+
+  function toggleGuide() {
+    if (typeof window !== "undefined" && window.innerWidth <= 950) {
+      N((v) => !v);
+    } else {
+      setSidebarCollapsed((v) => !v);
+    }
+  }
+
+  const audioCache = useRef<Map<string, Blob>>(new Map());
+  const preloadRun = useRef<{ idsKey: string; abort: AbortController } | null>(
+    null,
+  );
+  const plannedQueue = useRef<{ key: string; ids: string[] } | null>(null);
+  const pendingUploads = useRef<Map<string, { track: Track; expires: number }>>(
+    new Map(),
+  );
+  const cloudIds = cloudTracks.map((x) => x.id).join(",");
+
+  function mergePendingUploads(serverTracks: Track[]): Track[] {
+    const now = Date.now();
+    const serverIds = new Set(serverTracks.map((item) => item.id));
+    for (const [id, entry] of pendingUploads.current.entries()) {
+      if (serverIds.has(id) || entry.expires <= now) {
+        pendingUploads.current.delete(id);
+      }
+    }
+    const extras = Array.from(pendingUploads.current.values()).map(
+      (entry) => entry.track,
+    );
+    return extras.length ? [...extras, ...serverTracks] : serverTracks;
+  }
+
+  function getCachedAudio(id: string): Blob | undefined {
+    const cache = audioCache.current;
+    const hit = cache.get(id);
+    if (!hit) return undefined;
+    cache.delete(id);
+    cache.set(id, hit);
+    return hit;
+  }
+
+  function setCachedAudio(id: string, blob: Blob, activeId?: string) {
+    const cache = audioCache.current;
+    cache.delete(id);
+    cache.set(id, blob);
+    let totalBytes = 0;
+    for (const b of cache.values()) totalBytes += b.size;
+    for (const key of Array.from(cache.keys())) {
+      if (
+        cache.size <= MAX_AUDIO_CACHE_TRACKS &&
+        totalBytes <= MAX_AUDIO_CACHE_BYTES
+      )
+        break;
+      if (key === id || key === activeId) continue;
+      const removed = cache.get(key);
+      cache.delete(key);
+      if (removed) totalBytes -= removed.size;
+    }
+  }
+
+  async function fetchTrackBlob(
+    id: string,
+    signal: AbortSignal,
+  ): Promise<Blob | null> {
+    const r = await fetch("/api?audio=" + encodeURIComponent(id), {
+      signal,
+      headers: { Range: "bytes=0-" + (MAX_TRACK_BLOB_BYTES - 1) },
+    });
+    if (!r.ok) return null;
+    const total = Number(
+      r.headers.get("content-range")?.split("/")[1] ||
+        r.headers.get("content-length") ||
+        0,
+    );
+    if (total > MAX_TRACK_BLOB_BYTES) {
+      await r.body?.cancel().catch(() => {});
+      return null;
+    }
+    const blob = await r.blob();
+    if (!blob.size || (total > 0 && blob.size !== total)) return null;
+    return blob;
+  }
+
+  useEffect(() => {
+    const onHash = () => {
+      P(pageFromHash(window.location.hash));
+      Q("");
+      L("");
+      D(40);
+      N(false);
+      F(false);
+    };
+    const onResize = () => {
+      if (window.innerWidth > 950) N(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (modal) {
+        setModal(null);
+      } else if (full) {
+        F(false);
+      } else if (menu) {
+        N(false);
+      }
+    };
+    window.addEventListener("hashchange", onHash);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("hashchange", onHash);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [modal, full, menu]);
+
+  async function fetchAllCloudTracks(): Promise<Track[]> {
+    const all: Track[] = [];
+    for (let offset = 0; ; offset += 500) {
+      const batch: Track[] = await api("tracks=" + offset + "&limit=500");
+      all.push(...batch);
+      if (batch.length < 500) break;
+    }
+    return mergePendingUploads(all);
+  }
+
+  async function syncDriveNow() {
+    if (!cloud || syncing) return;
+    setSyncing(true);
+    M("Syncing library with Google Drive…");
+    try {
+      await api("scan", {});
+      const all = await fetchAllCloudTracks();
+      setCloudTracks(all);
+      set("cloud:tracks", all).catch(() => {});
+      M("Library synced with Drive (" + all.length + " tracks).");
+    } catch (e) {
+      M(e instanceof Error ? e.message : "Could not sync Drive right now.");
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!ready || !cloud || !sessionVerified) return;
+    let busy = false,
+      disposed = false;
+    async function sync() {
+      if (document.hidden || busy) return;
+      busy = true;
+      try {
+        const ids = await api("inventory");
+        if (disposed) return;
+        const expected = ids.join(",");
+        const serverOnlyIds = cloudTracks
+          .filter((x) => !pendingUploads.current.has(x.id))
+          .map((x) => x.id)
+          .join(",");
+        if (expected === serverOnlyIds) return;
+        const all = await fetchAllCloudTracks();
+        if (!disposed) {
+          setCloudTracks(all);
+          set("cloud:tracks", all).catch(() => {});
+        }
+      } catch {
+        if (!disposed)
+          M("Library refresh failed. Check your connection or sign in again.");
+      } finally {
+        busy = false;
+      }
+    }
+    const timer = setInterval(sync, 45000);
+    window.addEventListener("focus", sync);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      window.removeEventListener("focus", sync);
+      document.removeEventListener("visibilitychange", sync);
+    };
+  }, [cloud, ready, sessionVerified, cloudIds]);
+
+  async function load() {
+    let optimisticApplied = false;
+    try {
+      const optimisticSignedIn = localStorage.getItem("still:signedIn") === "1";
+      const initPromise = api("init") as Promise<{
+        signedIn: boolean;
+        tracks: Track[];
+      }>;
+      const [idbKeys, cachedCloud] = await Promise.all([
+        keys(),
+        optimisticSignedIn
+          ? get<Track[]>("cloud:tracks").catch(() => undefined)
+          : Promise.resolve(undefined),
+      ]);
+      const local = await Promise.all(
+        idbKeys
+          .filter((k) => String(k).startsWith("track:"))
+          .map((k) => get<Track>(k)),
+      );
+      const localList = (local.filter(Boolean).reverse() as Track[]) || [];
+      restoredPos.current = Number(
+        localStorage.getItem(posKey(optimisticSignedIn)) || 0,
+      );
+      setLocalTracks(localList);
+
+      if (optimisticSignedIn && cachedCloud?.length) {
+        const cachedState = readState(true);
+        if (cachedState.volume > 0) lastVol.current = cachedState.volume;
+        restoredPos.current = Number(localStorage.getItem(posKey(true)) || 0);
+        C(true);
+        S(cachedState);
+        setCloudTracks(cachedCloud);
+        R(true);
+        optimisticApplied = true;
+      }
+
+      const initRes = await initPromise;
+      if (initRes.signedIn) {
+        localStorage.setItem("still:signedIn", "1");
+        const initialRows = [...(initRes.tracks || [])];
+        if (initialRows.length === 500) {
+          for (let offset = 500; ; offset += 500) {
+            const batch: Track[] = await api("tracks=" + offset + "&limit=500");
+            initialRows.push(...batch);
+            if (batch.length < 500) break;
+          }
+        }
+        const allCloud = mergePendingUploads(initialRows);
+        if (!optimisticApplied) {
+          const loadedState = readState(true);
+          if (loadedState.volume > 0) lastVol.current = loadedState.volume;
+          restoredPos.current = Number(localStorage.getItem(posKey(true)) || 0);
+          C(true);
+          S(loadedState);
+        }
+        setCloudTracks(allCloud);
+        set("cloud:tracks", allCloud).catch(() => {});
+        setSessionVerified(true);
+      } else {
+        localStorage.removeItem("still:signedIn");
+        del("cloud:tracks").catch(() => {});
+        const loadedState = readState(false);
+        if (loadedState.volume > 0) lastVol.current = loadedState.volume;
+        restoredPos.current = Number(localStorage.getItem(posKey(false)) || 0);
+        C(false);
+        setCloudTracks([]);
+        setSessionVerified(false);
+        S(loadedState);
+      }
+    } catch (e) {
+      if (!optimisticApplied) {
+        M(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      R(true);
+    }
+  }
+
+  useEffect(() => {
+    const startPage = pageFromHash(window.location.hash);
+    P(startPage);
+    if (!window.location.hash) {
+      history.replaceState(null, "", "#" + slugs[startPage]);
+    }
+    S(readState(false));
+    load();
+    navigator.serviceWorker?.register("/sw.js");
+  }, []);
+
+  useEffect(() => {
+    if (s.volume > 0) lastVol.current = s.volume;
+    if (ready) {
+      localStorage.setItem(cloud ? "still:cloud" : "still", JSON.stringify(s));
+      localStorage.setItem(
+        "still:prefs",
+        JSON.stringify({
+          volume: s.volume,
+          auto: s.auto,
+          shuffle: s.shuffle,
+          repeat: s.repeat,
+        }),
+      );
+    }
+    if (audio.current) audio.current.volume = s.volume;
+  }, [s, ready, cloud]);
+
+  useEffect(() => {
+    const a = audio.current!;
+    if (!t) {
+      H(0);
+      U(0);
+      A(false);
+      setBuffering(false);
+      pendingSeek.current = null;
+      return;
+    }
+    const id = t.id;
+    const shouldPlay = resume.current;
+    resume.current = false;
+    U(t.duration || 0);
+
+    if (
+      !shouldPlay &&
+      !id.startsWith("local:") &&
+      !audioCache.current.has(id)
+    ) {
+      const initialPos = Number(localStorage.getItem(posKey(cloud)) || 0);
+      restoredPos.current = initialPos;
+      H(initialPos);
+      pendingSeek.current = initialPos > 0 ? initialPos : null;
+      return;
+    }
+
+    let stopped = false,
+      url = "";
+    const ac = new AbortController();
+
+    if (shouldPlay) {
+      if (pendingSeek.current === null) {
+        H(0);
+        restoredPos.current = 0;
+      }
+      if (!id.startsWith("local:") && !audioCache.current.has(id)) {
+        setBuffering(true);
+      }
+    } else {
+      const initialPos = Number(localStorage.getItem(posKey(cloud)) || 0);
+      restoredPos.current = initialPos;
+      H(initialPos);
+    }
+
+    async function start() {
+      if (id.startsWith("local:")) {
+        const file = await get(id);
+        if (stopped || !file) return;
+        url = URL.createObjectURL(file);
+      } else {
+        const cached = getCachedAudio(id);
+        if (cached) {
+          url = URL.createObjectURL(cached);
+        } else {
+          const blob = await fetchTrackBlob(id, ac.signal).catch(() => null);
+          if (stopped) return;
+          if (blob) {
+            setCachedAudio(id, blob, id);
+            url = URL.createObjectURL(blob);
+          }
+        }
+      }
+      if (stopped) return;
+      a.src = url || "/api?audio=" + encodeURIComponent(id);
+      if (shouldPlay) {
+        if (pendingSeek.current === null) {
+          localStorage.setItem(posKey(cloud), "0");
+        }
+        a.play().catch((err) => {
+          if (!stopped && err?.name !== "AbortError") {
+            setBuffering(false);
+            M("Cannot play this file. Check format or Drive access.");
+          }
+        });
+      } else {
+        const savedPos = restoredPos.current;
+        if (savedPos > 0) {
+          try {
+            a.currentTime = savedPos;
+          } catch {
+            // Applied in onLoadedMetadata once metadata arrives.
+          }
+        }
+      }
+    }
+    start().catch((e) => {
+      if (!stopped) {
+        setBuffering(false);
+        M(e instanceof Error ? e.message : String(e));
+      }
+    });
+    return () => {
+      stopped = true;
+      ac.abort();
+      setBuffering(false);
+      a.pause();
+      a.removeAttribute("src");
+      a.load();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [t?.id, cloud, playTrigger]);
+
+  function play(x: Track, rows?: Track[]) {
+    M("");
+    if (rows) patch({ queue: rows.map((r) => r.id) });
+    if (x.id === s.id) {
+      if (audio.current?.hasAttribute("src")) {
+        audio.current.play().catch((err) => {
+          if (err?.name !== "AbortError") {
+            setBuffering(false);
+            M("Playback unavailable");
+          }
+        });
+      } else {
+        resume.current = true;
+        if (!x.id.startsWith("local:") && !audioCache.current.has(x.id)) {
+          setBuffering(true);
+        }
+        setPlayTrigger((n) => n + 1);
+      }
+      return;
+    }
+    resume.current = true;
+    H(0);
+    U(x.duration || 0);
+    pendingSeek.current = null;
+    patch({ id: x.id });
+  }
+
+  function playNext(x: Track) {
+    if (x.source) return;
+    if (x.id === s.id && s.queue.includes(x.id)) {
+      M('"' + (x.title || "Track") + '" is already playing.');
+      return;
+    }
+    const withoutTarget = s.queue.filter((id) => id !== x.id);
+    const activeIdx = s.id ? withoutTarget.indexOf(s.id) : -1;
+    const insertAt = activeIdx >= 0 ? activeIdx + 1 : 0;
+    const nextQueue = [
+      ...withoutTarget.slice(0, insertAt),
+      x.id,
+      ...withoutTarget.slice(insertAt),
+    ];
+    if (s.shuffle) {
+      const resolvedIds = resolve(nextQueue).map((item) => item.id);
+      const preserved = (plannedQueue.current?.ids || []).filter(
+        (id) => id !== s.id && id !== x.id && resolvedIds.includes(id),
+      );
+      const pool = resolvedIds.filter(
+        (id) => id !== s.id && id !== x.id && !preserved.includes(id),
+      );
+      while (pool.length) {
+        const pick = Math.floor(Math.random() * pool.length);
+        preserved.push(pool.splice(pick, 1)[0]);
+      }
+      plannedQueue.current = {
+        key: JSON.stringify([s.id, resolvedIds]),
+        ids: [x.id, ...preserved],
+      };
+    }
+    patch({ queue: nextQueue });
+    M('Playing "' + (x.title || "track") + '" next.');
+  }
+
+  function toggle() {
+    if (playing) {
+      const el = audio.current!;
+      if (el.hasAttribute("src") && el.currentTime > 0) {
+        H(el.currentTime);
+        localStorage.setItem(posKey(cloud), String(el.currentTime));
+      }
+      el.pause();
+    } else if (t) {
+      play(t);
+    } else if (tracks.length) {
+      play(tracks[0], tracks);
+    }
+  }
+
+  const resolve = (ids: string[]) =>
+    ids.map((id) => tracks.find((x) => x.id === id)).filter(Boolean) as Track[];
+
+  function getUpcomingIds(count = 3): string[] {
+    const queue = resolve(s.queue);
+    if (!queue.length) return [];
+    if (!s.shuffle) {
+      const i = queue.findIndex((x) => x.id === s.id);
+      const upcoming: string[] = [];
+      for (let stepOffset = 1; stepOffset <= queue.length; stepOffset++) {
+        let candidate: Track | undefined;
+        if (i >= 0 && i + stepOffset < queue.length) {
+          candidate = queue[i + stepOffset];
+        } else if (s.repeat === 2 || i === -1) {
+          const base = i < 0 ? 0 : i;
+          candidate = queue[(base + stepOffset) % queue.length];
+        } else {
+          break;
+        }
+        if (
+          candidate &&
+          candidate.id !== s.id &&
+          !upcoming.includes(candidate.id)
+        ) {
+          upcoming.push(candidate.id);
+          if (upcoming.length >= count) break;
+        }
+      }
+      return upcoming;
+    }
+
+    const queueIds = queue.map((x) => x.id);
+    const key = JSON.stringify([s.id, queueIds]);
+    if (plannedQueue.current?.key === key) {
+      return plannedQueue.current.ids.slice(0, count);
+    }
+
+    const prevIds = plannedQueue.current?.ids || [];
+    if (
+      prevIds[0] === s.id &&
+      plannedQueue.current &&
+      JSON.stringify(JSON.parse(plannedQueue.current.key)[1]) ===
+        JSON.stringify(queueIds)
+    ) {
+      const remaining = prevIds.slice(1);
+      if (remaining.length || s.repeat !== 2) {
+        plannedQueue.current = { key, ids: remaining };
+        return remaining.slice(0, count);
+      }
+    }
+    const preserved =
+      prevIds[0] === s.id
+        ? prevIds.slice(1).filter((id) => id !== s.id && queueIds.includes(id))
+        : [];
+    const pool = queueIds.filter(
+      (id) => id !== s.id && !preserved.includes(id),
+    );
+    const picked = [...preserved];
+    while (pool.length) {
+      const idx = Math.floor(Math.random() * pool.length);
+      picked.push(pool.splice(idx, 1)[0]);
+    }
+    if (!picked.length && queue.length === 1 && s.repeat === 2) {
+      picked.push(queue[0].id);
+    }
+    plannedQueue.current = { key, ids: picked };
+    return picked.slice(0, count);
+  }
+
+  function nextTrack() {
+    const nextId = getUpcomingIds(1)[0];
+    if (!nextId) return undefined;
+    return tracks.find((x) => x.id === nextId);
+  }
+
+  useEffect(() => {
+    if (!s.shuffle) plannedQueue.current = null;
+    if (!playing || buffering) {
+      preloadRun.current?.abort.abort();
+      preloadRun.current = null;
+      return;
+    }
+    const targets = getUpcomingIds(3).filter(
+      (id) => !id.startsWith("local:") && !audioCache.current.has(id),
+    );
+    const idsKey = targets.join(",");
+    if (!targets.length) {
+      preloadRun.current?.abort.abort();
+      preloadRun.current = null;
+      return;
+    }
+    if (preloadRun.current?.idsKey === idsKey) return;
+    preloadRun.current?.abort.abort();
+    const ac = new AbortController();
+    preloadRun.current = { idsKey, abort: ac };
+
+    (async () => {
+      for (const id of targets) {
+        if (ac.signal.aborted) break;
+        if (audioCache.current.has(id)) continue;
+        try {
+          const blob = await fetchTrackBlob(id, ac.signal);
+          if (ac.signal.aborted) break;
+          if (blob) setCachedAudio(id, blob, s.id);
+        } catch {
+          if (ac.signal.aborted) break;
+        }
+      }
+      if (preloadRun.current?.abort === ac) {
+        preloadRun.current = null;
+      }
+    })();
+  }, [
+    playing,
+    buffering,
+    s.repeat,
+    s.shuffle,
+    s.id,
+    s.queue,
+    cloudTracks,
+    localTracks,
+    cloud,
+    showLocal,
+  ]);
+  useEffect(() => () => preloadRun.current?.abort.abort(), []);
+
+  function step(dir: number, end = false) {
+    const a = audio.current!;
+    if (end && s.repeat === 1 && t) {
+      H(0);
+      a.currentTime = 0;
+      play(t);
+      return;
+    }
+
+    const rows = resolve(s.queue),
+      i = rows.findIndex((x) => x.id === s.id);
+    if (!rows.length) {
+      if (!end && t) {
+        H(0);
+        a.currentTime = 0;
+        play(t);
+      }
+      return;
+    }
+    if (dir > 0) {
+      if (!end && s.repeat === 1 && rows.length === 1) {
+        H(0);
+        a.currentTime = 0;
+        play(rows[0]);
+        return;
+      }
+      const x = nextTrack() || (!end ? rows[0] : undefined);
+      if (!x) {
+        if (end && s.auto) {
+          const pick = recommend();
+          if (pick) {
+            patch({ queue: [...s.queue, pick.id] });
+            play(pick);
+          }
+        }
+        return;
+      }
+      if (x.id === s.id) {
+        H(0);
+        a.currentTime = 0;
+      }
+      play(x);
+      return;
+    }
+    const prevIdx = i <= 0 ? rows.length - 1 : i - 1;
+    const x = rows[prevIdx];
+    if (!x) return;
+    if (x.id === s.id) {
+      H(0);
+      a.currentTime = 0;
+    }
+    play(x);
+  }
+
+  useEffect(() => {
+    if (!navigator.mediaSession || !t) return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: t.title || "Untitled track",
+      artist: t.artist || "Unknown artist",
+      album: t.album || "",
+      artwork: [{ src: cover(t) }],
+    });
+    navigator.mediaSession.setActionHandler("nexttrack", () => step(1));
+    navigator.mediaSession.setActionHandler("previoustrack", () => step(-1));
+    navigator.mediaSession.setActionHandler("play", () => play(t));
+    navigator.mediaSession.setActionHandler("pause", () =>
+      audio.current!.pause(),
+    );
+  }, [s, cloudTracks, localTracks, cloud, showLocal, badArt]);
+
+  async function add(files: File[]) {
+    if (!ready) return M("Wait for the library to load.");
+    if (!files.length) return;
+    if (cloud) {
+      if (
+        !confirm(
+          "Upload " + files.length + " file(s) to STILL Music on Google Drive?",
+        )
+      )
+        return;
+      const pending = new Set<string>();
+      const notes: string[] = [];
+      let addedNow = 0;
+      for (const f of files) {
+        const ext = f.name.split(".").pop()?.toLowerCase() || "";
+        if (!allowedExts.has(ext) || f.size === 0) {
+          notes.push(
+            f.name + " — Choose a valid MP3, FLAC, AAC, M4A, or WAV file.",
+          );
+          continue;
+        }
+        M("Uploading " + f.name + " to Drive…");
+        try {
+          const response = await fetch("/api?upload", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "X-File-Name": encodeURIComponent(f.name),
+            },
+            body: f,
+          });
+          if (!response.ok) {
+            notes.push(f.name + " — " + (await response.text()));
+            continue;
+          }
+          const payload = (await response.json()) as {
+            id: string;
+            indexed?: boolean;
+            track?: Track;
+          };
+          const uploadedId = payload.id;
+          if (f.size <= MAX_TRACK_BLOB_BYTES) {
+            setCachedAudio(uploadedId, f, s.id);
+          }
+          const optimisticTrack: Track = payload.track || {
+            id: uploadedId,
+            title: f.name.replace(/\.\w+$/, ""),
+            artist: "Unknown artist",
+          };
+          addedNow++;
+          if (payload.indexed) {
+            pendingUploads.current.delete(uploadedId);
+          } else {
+            pendingUploads.current.set(uploadedId, {
+              track: optimisticTrack,
+              expires: Date.now() + 300_000,
+            });
+            pending.add(uploadedId);
+          }
+          setCloudTracks((old) => {
+            const next = [
+              optimisticTrack,
+              ...old.filter((item) => item.id !== uploadedId),
+            ];
+            set("cloud:tracks", next).catch(() => {});
+            return next;
+          });
+        } catch {
+          notes.push(f.name + " — check Drive before retrying");
+        }
+      }
+      if (pending.size) {
+        M("Uploaded to Drive. Syncing metadata…");
+        api("scan", {}).catch(() => {});
+        for (let i = 0; i < 6 && pending.size; i++) {
+          await new Promise((done) => setTimeout(done, 1500));
+          try {
+            const rows: Track[] = await api("tracks=0&limit=50");
+            const fresh = rows.filter((x) => pending.delete(x.id));
+            if (fresh.length) {
+              for (const x of fresh) pendingUploads.current.delete(x.id);
+              setCloudTracks((old) => {
+                const next = [
+                  ...fresh,
+                  ...old.filter((item) => !fresh.some((x) => x.id === item.id)),
+                ];
+                set("cloud:tracks", next).catch(() => {});
+                return next;
+              });
+            }
+          } catch {
+            break;
+          }
+        }
+      }
+      if (addedNow) {
+        notes.unshift(
+          addedNow + (addedNow === 1 ? " track added." : " tracks added."),
+        );
+      }
+      if (notes.length) M(notes.join(" · "));
+      return;
+    }
+    for (const f of files) {
+      const ext = f.name.split(".").pop()?.toLowerCase() || "";
+      if (!allowedExts.has(ext) && !f.type.startsWith("audio/")) {
+        M(
+          'Unsupported file "' +
+            f.name +
+            '". Choose an MP3, FLAC, AAC, M4A, or WAV file.',
+        );
+        continue;
+      }
+      if (f.size === 0) {
+        M('File "' + f.name + '" is empty.');
+        continue;
+      }
+      try {
+        M("Reading " + f.name);
+        const id =
+          "local:" +
+          Array.from(
+            new Uint8Array(
+              await crypto.subtle.digest("SHA-256", await f.arrayBuffer()),
+            ),
+          ).join("-");
+        if (await get(id)) {
+          M("Already imported");
+          continue;
+        }
+        const { parseBlob } = await import("music-metadata");
+        const { common: c, format } = await parseBlob(f);
+        const pic = c.picture?.[0];
+        const row: Track = {
+          id,
+          title: c.title || f.name.replace(/\.\w+$/, ""),
+          artist: c.artist || "Unknown artist",
+          genre: c.genres?.[0],
+          album: c.album,
+          year: c.year?.toString(),
+          duration: format.duration,
+          art:
+            pic && pic.data.length < 2000000
+              ? "data:" +
+                pic.format +
+                ";base64," +
+                btoa(
+                  Array.from(pic.data, (n) => String.fromCharCode(n)).join(""),
+                )
+              : undefined,
+        };
+        await set(id, f);
+        await set("track:" + id, row);
+        setLocalTracks((old) => [row, ...old]);
+        M("");
+      } catch {
+        M(
+          'Could not read "' +
+            f.name +
+            '". Please choose a valid MP3, FLAC, AAC, M4A, or WAV audio file.',
+        );
+      }
+    }
+  }
+
+  function openEditModal(x: Track) {
+    setModal({
+      type: "editTrack",
+      track: x,
+      title: x.title || "",
+      artist: x.artist || "",
+      album: x.album || "",
+      genre: x.genre || "",
+      year: x.year || "",
+      art: x.art && x.art.startsWith("https://") ? x.art : "",
+      clearArt: false,
+      error: "",
+      saving: false,
+    });
+  }
+
+  async function saveEditModal() {
+    if (!modal || modal.type !== "editTrack") return;
+    const title = modal.title.trim();
+    const artist = modal.artist.trim();
+    const album = modal.album.trim();
+    const genre = modal.genre.trim();
+    const year = modal.year.trim();
+    const artInput = modal.art.trim();
+    if (!title) {
+      setModal({ ...modal, error: "Title is required." });
+      return;
+    }
+    if (!artist) {
+      setModal({ ...modal, error: "Artist is required." });
+      return;
+    }
+    if (artInput && !isValidHttpsUrl(artInput)) {
+      setModal({
+        ...modal,
+        error: "Artwork URL must be a valid https:// URL.",
+      });
+      return;
+    }
+    const nextArt = modal.clearArt
+      ? undefined
+      : artInput || modal.track.art || undefined;
+    const row: Track = {
+      ...modal.track,
+      title,
+      artist,
+      album: album || undefined,
+      genre: genre || undefined,
+      year: year || undefined,
+      art: nextArt,
+    };
+    setModal({ ...modal, saving: true, error: "" });
+    try {
+      if (row.id.startsWith("local:")) {
+        await set("track:" + row.id, row);
+        setLocalTracks((old) => old.map((v) => (v.id === row.id ? row : v)));
+      } else {
+        await api("edit", {
+          ...row,
+          art: modal.clearArt ? undefined : artInput || undefined,
+          clearArt: modal.clearArt,
+        });
+        setCloudTracks((old) => {
+          const next = old.map((v) => (v.id === row.id ? row : v));
+          set("cloud:tracks", next).catch(() => {});
+          return next;
+        });
+        if (artInput || modal.clearArt) {
+          fetch("/api?art=" + encodeURIComponent(row.id), {
+            cache: "reload",
+          }).catch(() => {});
+        }
+      }
+      if (artInput) {
+        setBadArt((old) => {
+          if (!old[artInput]) return old;
+          const next = { ...old };
+          delete next[artInput];
+          return next;
+        });
+      }
+      setModal(null);
+    } catch (e) {
+      setModal((cur) =>
+        cur && cur.type === "editTrack"
+          ? {
+              ...cur,
+              saving: false,
+              error: e instanceof Error ? e.message : String(e),
+            }
+          : cur,
+      );
+    }
+  }
+
+  function addTrackToPlaylist(name: string, trackId: string) {
+    const trimmed = name.trim();
+    if (!isValidPlaylistName(trimmed)) return false;
+    patch({
+      lists: {
+        ...s.lists,
+        [trimmed]: Array.from(new Set([...(s.lists[trimmed] || []), trackId])),
+      },
+    });
+    return true;
+  }
+
+  function createPlaylist(name: string) {
+    const trimmed = name.trim();
+    if (!trimmed) return "Enter a playlist name.";
+    if (!isValidPlaylistName(trimmed)) return "Invalid playlist name.";
+    if (Object.prototype.hasOwnProperty.call(s.lists, trimmed))
+      return 'A playlist named "' + trimmed + '" already exists.';
+    patch({ lists: { ...s.lists, [trimmed]: [] } });
+    L(trimmed);
+    return "";
+  }
+
+  function renamePlaylist(oldName: string, newName: string) {
+    const trimmed = newName.trim();
+    if (!trimmed) return "Enter a playlist name.";
+    if (!isValidPlaylistName(trimmed)) return "Invalid playlist name.";
+    if (trimmed === oldName) return "";
+    if (Object.prototype.hasOwnProperty.call(s.lists, trimmed))
+      return 'A playlist named "' + trimmed + '" already exists.';
+    const nextLists: Record<string, string[]> = {};
+    for (const [k, v] of Object.entries(s.lists)) {
+      nextLists[k === oldName ? trimmed : k] = v;
+    }
+    patch({ lists: nextLists });
+    if (list === oldName) L(trimmed);
+    return "";
+  }
+
+  function deletePlaylist(name: string) {
+    const nextLists = { ...s.lists };
+    delete nextLists[name];
+    patch({ lists: nextLists });
+    if (list === name) L("");
+  }
+
+  const trimmedQ = q.trim().toLowerCase();
+  const matches = useMemo(
+    () => (trimmedQ ? searchLibrary(tracks, q) : []),
+    [tracks, q, trimmedQ],
+  );
+
+  function searchMusicBrainzNow() {
+    if (!cloud || trimmedQ.length < 2 || searching) return;
+    setSearching(true);
+    api("search=" + encodeURIComponent(q.trim()))
+      .then((rows) => {
+        E(rows);
+        M("");
+      })
+      .catch((e: Error) => M(e.message || String(e)))
+      .finally(() => setSearching(false));
+  }
+
+  useEffect(() => {
+    E([]);
+    setSearching(false);
+    if (!cloud || page !== 1 || matches.length || trimmedQ.length < 2) return;
+    let active = true;
+    const ac = new AbortController();
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const runSearch = (attempt: number) => {
+      setSearching(true);
+      api("search=" + encodeURIComponent(q.trim()), undefined, ac.signal)
+        .then((rows) => {
+          if (active) {
+            E(rows);
+            M("");
+            setSearching(false);
+          }
+        })
+        .catch((e: Error & { status?: number; name?: string }) => {
+          if (!active || e.name === "AbortError") return;
+          if (e.status === 429 && attempt === 0) {
+            retryTimer = setTimeout(() => runSearch(1), 1150);
+            return;
+          }
+          setSearching(false);
+          M(e.message || String(e));
+        });
+    };
+
+    const timer = setTimeout(() => runSearch(0), 750);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      if (retryTimer) clearTimeout(retryTimer);
+      ac.abort();
+    };
+  }, [q, page, cloud, matches.length, trimmedQ]);
+
+  useEffect(() => {
+    if (!cloud || page !== 5) return;
+    const refresh = () =>
+      api("requests")
+        .then((rows) => {
+          J(rows);
+          if (
+            rows.some(
+              (x: Track) =>
+                x.status === "Available" &&
+                !tracksRef.current.some(
+                  (t) => t.title === x.title && t.artist === x.artist,
+                ),
+            )
+          )
+            M(
+              "A requested track is available. Sync Drive or reload to refresh your library.",
+            );
+        })
+        .catch((e) => M(e instanceof Error ? e.message : String(e)));
+    refresh();
+    const timer = setInterval(refresh, 30000);
+    return () => clearInterval(timer);
+  }, [page, cloud]);
+
+  // Mood / Genre filter chips derived from actual library metadata
+  const genreCounts = new Map<string, number>();
+  for (const item of tracks) {
+    const g = item.genre?.trim();
+    if (g) genreCounts.set(g, (genreCounts.get(g) || 0) + 1);
+  }
+  const topGenres = Array.from(genreCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 7)
+    .map(([name]) => name);
+  const [prefs, setPrefs] = useState({
+    likes: [] as string[],
+    dislikes: [] as string[],
+    counts: {} as Record<string, number>,
+    pins: [] as string[],
+    hidden: [] as string[],
+    avoid: [] as string[],
+  });
+  const [menuTrack, setMenuTrack] = useState<Track | null>(null);
+  const hold = useRef<ReturnType<typeof setTimeout> | null>(null),
+    origin = useRef([0, 0]),
+    suppress = useRef(false);
+  const stopHold = () => {
+    if (hold.current) clearTimeout(hold.current);
+  };
+  useEffect(() => {
+    const saved = safeJson<typeof prefs>(localStorage.getItem("still-dial"));
+    if (saved) setPrefs((current) => ({ ...current, ...saved }));
+    const query = new URLSearchParams(location.search).get("song");
+    if (query) {
+      go(1);
+      Q(query);
+    }
+  }, []);
+  function remember(next: typeof prefs) {
+    setPrefs(next);
+    localStorage.setItem("still-dial", JSON.stringify(next));
+  }
+  function rate(id: string, kind: "likes" | "dislikes" | "avoid") {
+    const clear = (xs: string[]) => xs.filter((v) => v !== id);
+    const next = {
+      ...prefs,
+      likes: clear(prefs.likes),
+      dislikes: clear(prefs.dislikes),
+      avoid: clear(prefs.avoid),
+    };
+    if (!prefs[kind].includes(id)) next[kind].push(id);
+    remember(next);
+  }
+  const allowed = (x: Track) =>
+    !prefs.dislikes.includes(x.id) && !prefs.avoid.includes(x.id);
+  const { speedDialTracks, quickPicks } = useMemo(() => {
+    const ranked = tracks
+      .filter(allowed)
+      .sort(
+        (a, b) =>
+          (prefs.counts[b.id] || 0) - (prefs.counts[a.id] || 0) ||
+          Number(prefs.likes.includes(b.id)) -
+            Number(prefs.likes.includes(a.id)) ||
+          Number(s.history.includes(b.id)) - Number(s.history.includes(a.id)) ||
+          a.title.localeCompare(b.title),
+      );
+    const eligible = ranked.filter((x) => !prefs.hidden.includes(x.id));
+    const favorites = eligible.filter((x) => prefs.likes.includes(x.id));
+    const dialPool = [
+      ...resolve(prefs.pins).filter((x) => eligible.includes(x)),
+      ...eligible.filter((x) => prefs.counts[x.id] > 0).slice(0, 3),
+      ...favorites,
+      ...eligible,
+    ];
+    const speedDialTracks = Array.from(
+      new Map(dialPool.map((x) => [x.id, x])).values(),
+    ).slice(0, 6);
+    const dialIds = new Set(speedDialTracks.map((x) => x.id));
+    const quickPicks = ranked.filter(
+      (x) => !dialIds.has(x.id) && !prefs.likes.includes(x.id),
+    );
+    return { speedDialTracks, quickPicks };
+  }, [tracks, prefs, s.history]);
+  const listen = useRef({ id: "", pos: 0, seconds: 0, counted: false });
+  function recordListen(a: HTMLAudioElement) {
+    if (!s.id || a.paused || a.seeking) return;
+    if (listen.current.id !== s.id)
+      listen.current = { id: s.id, pos: 0, seconds: 0, counted: false };
+    const run = listen.current,
+      delta = a.currentTime - run.pos;
+    run.pos = a.currentTime;
+    if (delta > 0 && delta <= 2) run.seconds += delta;
+    if (!run.counted && run.seconds >= Math.min(30, (a.duration || 60) / 2)) {
+      run.counted = true;
+      remember({
+        ...prefs,
+        counts: { ...prefs.counts, [s.id]: (prefs.counts[s.id] || 0) + 1 },
+      });
+    }
+  }
+  const homeFilteredTracks =
+    chip === "All"
+      ? quickPicks
+      : chip === "Recently played"
+        ? resolve(s.history)
+        : quickPicks.filter(
+            (x) => (x.genre || "").trim().toLowerCase() === chip.toLowerCase(),
+          );
+
+  const rows =
+    page === 7
+      ? resolve(s.queue)
+      : page === 4
+        ? resolve(s.history)
+        : page === 3
+          ? list
+            ? resolve(s.lists[list] || [])
+            : []
+          : page === 1
+            ? matches.length
+              ? external.length
+                ? [...matches, ...external]
+                : matches
+              : external
+            : page === 5
+              ? requests
+              : page === 2 && sort !== "Newest"
+                ? [...tracks].sort((a, b) => {
+                    const av = String(a[sort as keyof Track] || "").trim();
+                    const bv = String(b[sort as keyof Track] || "").trim();
+                    if (!av && bv) return 1;
+                    if (av && !bv) return -1;
+                    const cmp = av.localeCompare(bv, undefined, {
+                      sensitivity: "base",
+                    });
+                    return cmp !== 0
+                      ? cmp
+                      : (a.title || "").localeCompare(
+                          b.title || "",
+                          undefined,
+                          {
+                            sensitivity: "base",
+                          },
+                        );
+                  })
+                : page === 0
+                  ? homeFilteredTracks
+                  : tracks;
+
+  function move(i: number, d: number) {
+    const ids = rows.map((r) => r.id);
+    const [v] = ids.splice(i, 1);
+    if (d) ids.splice(i + d, 0, v);
+    if (page === 7) patch({ queue: ids });
+    else if (list) patch({ lists: { ...s.lists, [list]: ids } });
+  }
+
+  const playlistNames = Object.keys(s.lists);
+  const canPaginate =
+    page === 2 ||
+    (page === 1 && !!trimmedQ) ||
+    (page === 3 && !!list) ||
+    page === 4 ||
+    page === 5 ||
+    page === 7;
+  const showGroupHeaders =
+    page === 2 && (sort === "artist" || sort === "album" || sort === "genre");
+
+  function groupLabel(x: Track) {
+    if (sort === "artist") return x.artist?.trim() || "Unknown artist";
+    if (sort === "album") return x.album?.trim() || "Unknown album";
+    if (sort === "genre") return x.genre?.trim() || "No genre";
+    return "";
+  }
+
+  const seekProgressPct =
+    duration > 0 ? Math.min(100, Math.max(0, (time / duration) * 100)) : 0;
+  const seekStyle = {
+    "--seek-pct": seekProgressPct + "%",
+  } as CSSProperties;
+
+  const controls = (
+    <div className="controls">
+      <button
+        className={"sec-ctrl " + (s.shuffle ? "on" : "")}
+        title={s.shuffle ? "Shuffle on" : "Shuffle off"}
+        aria-label="Shuffle"
+        aria-pressed={s.shuffle}
+        onClick={() => patch({ shuffle: !s.shuffle })}
+      >
+        <Shuffle />
+      </button>
+      <button title="Previous" disabled={!t} onClick={() => step(-1)}>
+        <SkipBack />
+      </button>
+      <button
+        className="circle"
+        disabled={!t && !tracks.length}
+        title={playing ? "Pause" : buffering ? "Loading" : "Play"}
+        aria-busy={buffering}
+        onClick={toggle}
+      >
+        {playing ? (
+          <Pause fill="currentColor" />
+        ) : buffering ? (
+          <Loader2 className="spin" />
+        ) : (
+          <Play fill="currentColor" />
+        )}
+      </button>
+      <button title="Next" disabled={!t} onClick={() => step(1)}>
+        <SkipForward />
+      </button>
+      <button
+        className={"sec-ctrl " + (s.repeat ? "on" : "")}
+        title={["Repeat off", "Repeat one", "Repeat all"][s.repeat]}
+        aria-label={["Repeat off", "Repeat one", "Repeat all"][s.repeat]}
+        onClick={() => patch({ repeat: (s.repeat + 1) % 3 })}
+      >
+        {s.repeat === 1 ? <Repeat1 /> : <Repeat />}
+      </button>
+    </div>
+  );
+
+  let prevGroup = "";
+  const homeRowsCap = rows.length <= 6 ? rows.length : 12;
+  const visibleRows = rows.slice(0, page === 0 ? homeRowsCap : limit);
+
+  function recommend() {
+    const recent = resolve(s.history.slice(0, 40)),
+      liked = resolve([
+        ...new Set([
+          ...prefs.likes,
+          ...prefs.pins,
+          ...Object.values(s.lists).flat(),
+        ]),
+      ]);
+    const candidates = tracks.filter(
+      (x) => !s.queue.includes(x.id) && x.id !== s.id && allowed(x),
+    );
+    return candidates
+      .map((x) => ({
+        x,
+        score:
+          Math.random() +
+          [...recent, ...liked, ...liked].reduce(
+            (sum, y, i) =>
+              sum +
+              ((x.artist === y.artist ? 4 : 0) +
+                (x.genre && x.genre === y.genre ? 2 : 0)) /
+                (1 + i / 20),
+            0,
+          ) -
+          (s.history.slice(0, 10).includes(x.id) ? 4 : 0),
+      }))
+      .sort((a, b) => b.score - a.score)[0]?.x;
+  }
+  function grip(id: string) {
+    return (
+      <button
+        className="queue-grip"
+        title="Hold and drag to reorder"
+        aria-label="Drag track to reorder"
+        onPointerDown={(e) => {
+          const el = e.currentTarget;
+          el.setPointerCapture(e.pointerId);
+          el.dataset.active = "";
+          stopHold();
+          hold.current = setTimeout(() => {
+            el.dataset.active = "yes";
+          }, 220);
+        }}
+        onPointerMove={(e) => {
+          if (!e.currentTarget.dataset.active) return;
+          const box =
+            e.currentTarget.closest(".ytm-full-queue-list") ||
+            document.scrollingElement;
+          if (box) {
+            const rect =
+              box === document.scrollingElement
+                ? { top: 0, bottom: innerHeight }
+                : box.getBoundingClientRect();
+            if (e.clientY < rect.top + 65) box.scrollBy(0, -28);
+            if (e.clientY > rect.bottom - 65) box.scrollBy(0, 28);
+          }
+        }}
+        onPointerUp={(e) => {
+          stopHold();
+          const el = e.currentTarget;
+          if (el.dataset.active) {
+            const target = document
+              .elementFromPoint(e.clientX, e.clientY)
+              ?.closest<HTMLElement>("[data-queue-id]")?.dataset.queueId;
+            if (target && target !== id) {
+              const ids = [...s.queue],
+                from = ids.indexOf(id),
+                to = ids.indexOf(target);
+              if (from >= 0 && to >= 0) {
+                ids.splice(from, 1);
+                ids.splice(to, 0, id);
+                patch({ queue: ids });
+              }
+            }
+          }
+          delete el.dataset.active;
+        }}
+        onPointerCancel={(e) => {
+          stopHold();
+          delete e.currentTarget.dataset.active;
+        }}
+      >
+        ⠿
+      </button>
+    );
+  }
+  function openActions(x: Track) {
+    stopHold();
+    setMenuTrack(x);
+  }
+  function action(label: string, fn: () => void) {
+    return (
+      <button
+        onClick={() => {
+          setMenuTrack(null);
+          fn();
+        }}
+      >
+        {label}
+      </button>
+    );
+  }
+
+  const upNextRows = resolve(s.queue);
+  const activePlaylistTotalSec =
+    page === 3 && list
+      ? rows.reduce((sum, item) => sum + (item.duration || 0), 0)
+      : 0;
+
+  return (
+    <>
+      {menuTrack && (
+        <div
+          className="dial-overlay"
+          onClick={() => setMenuTrack(null)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setMenuTrack(null);
+          }}
+        >
+          <section
+            className="dial-actions"
+            role="dialog"
+            aria-label="Song actions"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <strong>{menuTrack.title}</strong>
+            {action(
+              prefs.likes.includes(menuTrack.id) ? "Undo like" : "Like song",
+              () => rate(menuTrack.id, "likes"),
+            )}
+            {action(
+              prefs.dislikes.includes(menuTrack.id)
+                ? "Undo dislike"
+                : "Dislike song",
+              () => rate(menuTrack.id, "dislikes"),
+            )}
+            {action("Play next", () => playNext(menuTrack))}
+            {action("Add to queue", () =>
+              patch({ queue: Array.from(new Set([...s.queue, menuTrack.id])) }),
+            )}
+            {action("Save to playlist", () =>
+              setModal({
+                type: "addToPlaylist",
+                track: menuTrack,
+                newName: "",
+                error: "",
+              }),
+            )}
+            {action("Share song", async () => {
+              const u = new URL(location.href);
+              u.searchParams.set("song", menuTrack.title);
+              u.hash = "search";
+              try {
+                if (navigator.share)
+                  await navigator.share({
+                    title: menuTrack.title,
+                    url: u.href,
+                  });
+                else {
+                  await navigator.clipboard.writeText(u.href);
+                  M("Song search link copied");
+                }
+              } catch {
+                M("Sharing cancelled or unavailable");
+              }
+            })}
+            {action(
+              prefs.pins.includes(menuTrack.id)
+                ? "Unpin from Speed Dial"
+                : "Pin to Speed Dial",
+              () =>
+                remember({
+                  ...prefs,
+                  pins: prefs.pins.includes(menuTrack.id)
+                    ? prefs.pins.filter((id) => id !== menuTrack.id)
+                    : [menuTrack.id, ...prefs.pins].slice(0, 6),
+                }),
+            )}
+            {action("Remove from Speed Dial", () =>
+              remember({ ...prefs, hidden: [...prefs.hidden, menuTrack.id] }),
+            )}
+            {action(
+              prefs.avoid.includes(menuTrack.id)
+                ? "Undo not interested"
+                : "Not interested",
+              () => rate(menuTrack.id, "avoid"),
+            )}
+            <button autoFocus onClick={() => setMenuTrack(null)}>
+              Close
+            </button>
+          </section>
+        </div>
+      )}
+      <audio
+        ref={audio}
+        onLoadStart={() => {
+          if (t && !t.id.startsWith("local:") && resume.current)
+            setBuffering(true);
+        }}
+        onWaiting={() => {
+          if (t && !t.id.startsWith("local:")) setBuffering(true);
+        }}
+        onCanPlay={() => setBuffering(false)}
+        onPlaying={() => setBuffering(false)}
+        onPlay={() => {
+          A(true);
+          setBuffering(false);
+          if (s.id) {
+            patch({
+              history: [s.id, ...s.history.filter((v) => v !== s.id)].slice(
+                0,
+                200,
+              ),
+            });
+          }
+        }}
+        onPause={(e) => {
+          A(false);
+          setBuffering(false);
+          if (
+            e.currentTarget.hasAttribute("src") &&
+            restoredPos.current === 0 &&
+            e.currentTarget.currentTime > 0
+          ) {
+            H(e.currentTarget.currentTime);
+            localStorage.setItem(
+              posKey(cloud),
+              String(e.currentTarget.currentTime),
+            );
+          }
+        }}
+        onTimeUpdate={(e) => {
+          recordListen(e.currentTarget);
+          if (
+            e.currentTarget.hasAttribute("src") &&
+            restoredPos.current === 0
+          ) {
+            H(e.currentTarget.currentTime);
+            localStorage.setItem(
+              posKey(cloud),
+              String(e.currentTarget.currentTime),
+            );
+          }
+        }}
+        onLoadedMetadata={(e) => {
+          const d = e.currentTarget.duration || t?.duration || 0;
+          U(d);
+          if (pendingSeek.current !== null) {
+            const target = Math.min(
+              pendingSeek.current,
+              d || pendingSeek.current,
+            );
+            e.currentTarget.currentTime = target;
+            H(target);
+            localStorage.setItem(posKey(cloud), String(target));
+            pendingSeek.current = null;
+            restoredPos.current = 0;
+          } else if (restoredPos.current > 0) {
+            const target = Math.min(
+              restoredPos.current,
+              d || restoredPos.current,
+            );
+            e.currentTarget.currentTime = target;
+            H(target);
+            restoredPos.current = 0;
+          }
+        }}
+        onSeeked={(e) => {
+          listen.current.pos = e.currentTarget.currentTime;
+        }}
+        onEnded={() => {
+          listen.current.id = "";
+          step(1, true);
+        }}
+        onError={() => {
+          setBuffering(false);
+          if (t) M("Audio unavailable. Check browser codec or Drive settings.");
+        }}
+      />
+      <input
+        type="file"
+        hidden
+        multiple
+        accept="audio/*,.mp3,.wav,.m4a,.aac,.flac"
+        ref={input}
+        onChange={(e) => {
+          add(Array.from(e.target.files || []));
+          e.target.value = "";
+        }}
+      />
+
+      {/* YouTube Music Top Header Bar */}
+      <header className="ytm-topbar">
+        <div className="ytm-top-left">
+          <button
+            className="ytm-icon-btn"
+            aria-label={menu ? "Close navigation" : "Open navigation"}
+            title="Guide"
+            aria-expanded={menu}
+            onClick={toggleGuide}
+          >
+            <Menu />
+          </button>
+          <button
+            className="ytm-brand"
+            onClick={() => go(0)}
+            aria-label="STILL Home"
+          >
+            <span className="ytm-brand-badge">
+              <Play fill="currentColor" />
+            </span>
+            <span className="ytm-brand-word">STILL</span>
+          </button>
+        </div>
+
+        <div className="ytm-searchbar">
+          <Search />
+          <input
+            ref={searchInputRef}
+            placeholder="Search songs, artists, albums or genres"
+            value={q}
+            onFocus={() => {
+              if (page !== 1) P(1);
+            }}
+            onChange={(e) => {
+              M("");
+              if (page !== 1) P(1);
+              Q(e.target.value);
+            }}
+          />
+          {q && (
+            <button
+              className="ytm-clear-q"
+              aria-label="Clear search"
+              onClick={() => Q("")}
+            >
+              <X />
+            </button>
+          )}
+        </div>
+
+        <div className="ytm-top-right">
+          <button
+            className="ytm-mobile-search"
+            aria-label="Search"
+            title="Search"
+            onClick={() => {
+              go(1);
+              setTimeout(() => searchInputRef.current?.focus(), 50);
+            }}
+          >
+            <Search />
+          </button>
+          <button
+            className="pill ytm-upload-btn"
+            onClick={() => input.current?.click()}
+          >
+            <Plus />
+            {cloud ? "Upload music" : "Add music"}
+          </button>
+          <button
+            className="ytm-icon-btn ytm-hide-mobile"
+            aria-label="Recently Played"
+            title="Recently Played"
+            onClick={() => go(4)}
+          >
+            <History />
+          </button>
+          <button
+            className="ytm-avatar-btn"
+            aria-label="Open Settings"
+            title="Account & Settings"
+            onClick={() => go(6)}
+          >
+            {cloud ? "S" : <Settings />}
+          </button>
+        </div>
+      </header>
+
+      {menu && (
+        <div className="backdrop" aria-hidden="true" onClick={() => N(false)} />
+      )}
+
+      {/* YouTube Music Collapsible Left Guide Sidebar */}
+      <aside
+        className={
+          (menu ? "open " : "") + (sidebarCollapsed ? "collapsed" : "")
+        }
+      >
+        <div className="aside-head">
+          <button
+            className="ytm-icon-btn close-menu"
+            aria-label="Close navigation"
+            title="Close menu"
+            onClick={() => N(false)}
+          >
+            <X />
+          </button>
+          <button className="ytm-brand" onClick={() => go(0)}>
+            <span className="ytm-brand-badge">
+              <Play fill="currentColor" />
+            </span>
+            <span className="ytm-brand-word">STILL</span>
+          </button>
+        </div>
+
+        <div className="ytm-nav-group">
+          {icons.map((Icon, i) => (
+            <button
+              key={i}
+              className={page === i ? "active" : ""}
+              title={pages[i]}
+              onClick={() => go(i)}
+            >
+              <Icon />
+              <span>{pages[i]}</span>
+            </button>
+          ))}
+        </div>
+
+        <div className="ytm-sidebar-playlists">
+          <button
+            className="ytm-new-playlist-btn"
+            onClick={() => {
+              N(false);
+              setModal({ type: "createPlaylist", name: "", error: "" });
+            }}
+          >
+            <Plus /> New playlist
+          </button>
+
+          {playlistNames.map((k) => {
+            const count = resolve(s.lists[k] || []).length;
+            const selected = page === 3 && list === k;
+            return (
+              <div
+                key={k}
+                className={"ytm-side-pl-row " + (selected ? "on" : "")}
+              >
+                <button
+                  className="ytm-side-pl-btn"
+                  onClick={() => go(3, true, k)}
+                >
+                  <span className="ytm-side-pl-name">{k}</span>
+                  <small>
+                    Playlist · {count} {count === 1 ? "song" : "songs"}
+                  </small>
+                </button>
+                {count > 0 && (
+                  <button
+                    className="ytm-side-pl-play"
+                    title={"Play " + k}
+                    aria-label={"Play playlist " + k}
+                    onClick={() => {
+                      const plRows = resolve(s.lists[k] || []);
+                      if (plRows.length) play(plRows[0], plRows);
+                    }}
+                  >
+                    <Play fill="currentColor" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        <small className="ytm-side-status">
+          {cloud ? "●  Cloud signed in" : "●  On this device"}
+        </small>
+      </aside>
+
+      <main className={sidebarCollapsed ? "collapsed" : ""}>
+        {page !== 0 && (
+          <div className="ytm-page-header">
+            <h1>{pages[page]}</h1>
+            {page === 2 && cloud && (
+              <button
+                className="pill ytm-sync-btn"
+                disabled={syncing}
+                onClick={syncDriveNow}
+              >
+                <RefreshCw className={syncing ? "spin" : ""} />
+                {syncing ? "Syncing…" : "Sync Drive"}
+              </button>
+            )}
+          </div>
+        )}
+
+        {page === 0 && (
+          <>
+            {tracks.length > 0 && (
+              <div className="ytm-chips-row">
+                {["All", "Recently played", ...topGenres].map((label) => (
+                  <button
+                    key={label}
+                    className={"ytm-chip " + (chip === label ? "on" : "")}
+                    onClick={() => setChip(label)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {tracks.length === 0 ? (
+              <section className="ytm-empty-hero">
+                <small>STILL &nbsp; / &nbsp; PERSONAL LIBRARY</small>
+                <h2>Your music,{"\n"}your space.</h2>
+                <button
+                  className="pill primary"
+                  onClick={() => input.current?.click()}
+                >
+                  <FolderOpen />
+                  {cloud ? "Upload to Drive" : "Import music"}
+                </button>
+              </section>
+            ) : (
+              <>
+                {chip === "All" && speedDialTracks.length > 0 && (
+                  <div className="ytm-speed-dial">
+                    <div className="ytm-shelf-head">
+                      <h2>Speed dial</h2>
+                      <div className="ytm-shelf-actions">
+                        <button className="pill" onClick={() => go(4)}>
+                          History
+                        </button>
+                      </div>
+                    </div>
+                    <div className="ytm-dial-grid">
+                      {speedDialTracks.map((x) => (
+                        <div className="dial-wrap" key={x.id}>
+                          <button
+                            key={x.id}
+                            className="ytm-dial-card"
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              openActions(x);
+                            }}
+                            onPointerDown={(e) => {
+                              suppress.current = false;
+                              if (e.pointerType !== "mouse") {
+                                origin.current = [e.clientX, e.clientY];
+                                stopHold();
+                                hold.current = setTimeout(() => {
+                                  suppress.current = true;
+                                  openActions(x);
+                                }, 480);
+                              }
+                            }}
+                            onPointerMove={(e) => {
+                              if (
+                                Math.hypot(
+                                  e.clientX - origin.current[0],
+                                  e.clientY - origin.current[1],
+                                ) > 10
+                              )
+                                stopHold();
+                            }}
+                            onPointerUp={stopHold}
+                            onPointerCancel={stopHold}
+                            onClick={() => {
+                              if (!suppress.current) play(x, speedDialTracks);
+                              suppress.current = false;
+                            }}
+                          >
+                            <img
+                              src={cover(x)}
+                              loading="lazy"
+                              decoding="async"
+                              referrerPolicy="no-referrer"
+                              onError={(e) => {
+                                e.currentTarget.src = "/dusk.jpg";
+                                markBadArt(x.art);
+                              }}
+                              alt=""
+                            />
+                            <span className="ytm-dial-scrim" />
+                            <span className="ytm-dial-title">
+                              {x.title || "Untitled track"}
+                            </span>
+                            <span className="ytm-dial-play">
+                              <Play fill="currentColor" />
+                            </span>
+                          </button>
+                          <button
+                            className="dial-more"
+                            aria-label={"Song actions for " + x.title}
+                            onClick={() => openActions(x)}
+                          >
+                            •••
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="ytm-shelf-head">
+                  <h2>{chip === "All" ? "Quick picks" : chip}</h2>
+                  <div className="ytm-shelf-actions">
+                    <button
+                      className="pill ytm-outline-pill"
+                      onClick={() =>
+                        rows.length
+                          ? play(rows[0], rows)
+                          : input.current?.click()
+                      }
+                    >
+                      Play all
+                    </button>
+                    <button className="ytm-link-btn" onClick={() => go(2)}>
+                      View library <ChevronRight />
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
+          </>
+        )}
+
+        {msg && (
+          <p role="alert" title="Dismiss" onClick={() => M("")}>
+            <span>{msg}</span>
+            <X />
+          </p>
+        )}
+
+        {page === 1 && (
+          <>
+            <div className="ytm-mobile-search-input">
+              <input
+                autoFocus
+                placeholder="Search songs, artists, albums or genres"
+                value={q}
+                onChange={(e) => {
+                  M("");
+                  Q(e.target.value);
+                }}
+              />
+            </div>
+            {trimmedQ && (
+              <div className="ytm-search-meta">
+                <span>
+                  {matches.length
+                    ? `${matches.length} ${matches.length === 1 ? "match" : "matches"} in library`
+                    : searching
+                      ? "Searching MusicBrainz…"
+                      : external.length
+                        ? `${external.length} MusicBrainz results`
+                        : "No library matches"}
+                </span>
+                {cloud &&
+                  matches.length > 0 &&
+                  trimmedQ.length >= 2 &&
+                  !external.length && (
+                    <button
+                      className="pill ytm-outline-pill"
+                      disabled={searching}
+                      onClick={searchMusicBrainzNow}
+                    >
+                      {searching ? "Searching…" : "Also search MusicBrainz"}
+                    </button>
+                  )}
+              </div>
+            )}
+          </>
+        )}
+
+        {page === 2 && (
+          <div className="ytm-lib-bar">
+            <div className="ytm-lib-tabs">
+              <button className="on" onClick={() => go(2)}>
+                LIBRARY
+              </button>
+              <button onClick={() => go(3)}>PLAYLISTS</button>
+              <button onClick={() => go(4)}>HISTORY</button>
+            </div>
+            <div className="ytm-lib-controls">
+              <button
+                className="pill ytm-outline-pill"
+                disabled={!tracks.length}
+                onClick={() => {
+                  if (!tracks.length) return;
+                  patch({ shuffle: true });
+                  const idx = Math.floor(Math.random() * tracks.length);
+                  play(tracks[idx], tracks);
+                }}
+              >
+                <Shuffle /> Shuffle all
+              </button>
+              <select
+                aria-label="Sort library"
+                value={sort}
+                onChange={(e) => B(e.target.value)}
+              >
+                {sortOptions.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
+
+        {page === 3 && (
+          <>
+            <div className="playlist-bar">
+              <button
+                className="pill"
+                onClick={() =>
+                  setModal({ type: "createPlaylist", name: "", error: "" })
+                }
+              >
+                <Plus /> New playlist
+              </button>
+              {playlistNames.map((k) => {
+                const count = resolve(s.lists[k] || []).length;
+                return (
+                  <div
+                    key={k}
+                    className={
+                      "playlist-item " + (list === k ? "selected" : "")
+                    }
+                  >
+                    <button
+                      className={"pill " + (list === k ? "on" : "")}
+                      onClick={() => {
+                        D(40);
+                        L(list === k ? "" : k);
+                      }}
+                    >
+                      {k}
+                      <span className="playlist-count">({count})</span>
+                    </button>
+                    <button
+                      className="playlist-icon-btn"
+                      title={"Rename " + k}
+                      aria-label={"Rename playlist " + k}
+                      onClick={() =>
+                        setModal({
+                          type: "renamePlaylist",
+                          oldName: k,
+                          newName: k,
+                          error: "",
+                        })
+                      }
+                    >
+                      <Pencil />
+                    </button>
+                    <button
+                      className="playlist-icon-btn"
+                      title={"Delete " + k}
+                      aria-label={"Delete playlist " + k}
+                      onClick={() =>
+                        setModal({ type: "deletePlaylist", name: k })
+                      }
+                    >
+                      <Trash2 />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            {!list && playlistNames.length > 0 && (
+              <div className="ytm-pl-cards">
+                {playlistNames.map((k) => {
+                  const plRows = resolve(s.lists[k] || []);
+                  const thumbs = plRows.slice(0, 4);
+                  return (
+                    <div key={k} className="ytm-pl-card">
+                      <button
+                        className="ytm-pl-thumb-btn"
+                        onClick={() => {
+                          D(40);
+                          L(k);
+                        }}
+                      >
+                        {thumbs.length >= 4 ? (
+                          <div className="ytm-collage">
+                            {thumbs.map((tr) => (
+                              <img
+                                key={tr.id}
+                                src={cover(tr)}
+                                referrerPolicy="no-referrer"
+                                onError={(e) => {
+                                  e.currentTarget.src = "/dusk.jpg";
+                                  markBadArt(tr.art);
+                                }}
+                                alt=""
+                              />
+                            ))}
+                          </div>
+                        ) : thumbs.length > 0 ? (
+                          <img
+                            src={cover(thumbs[0])}
+                            referrerPolicy="no-referrer"
+                            onError={(e) => {
+                              e.currentTarget.src = "/dusk.jpg";
+                              markBadArt(thumbs[0].art);
+                            }}
+                            alt=""
+                          />
+                        ) : (
+                          <div className="ytm-pl-placeholder">
+                            <ListMusic />
+                          </div>
+                        )}
+                      </button>
+                      <div className="ytm-pl-card-meta">
+                        <button
+                          className="ytm-pl-card-name"
+                          onClick={() => {
+                            D(40);
+                            L(k);
+                          }}
+                        >
+                          {k}
+                        </button>
+                        <small>
+                          Playlist · {plRows.length}{" "}
+                          {plRows.length === 1 ? "track" : "tracks"}
+                        </small>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {list && (
+              <div className="ytm-pl-detail-head">
+                <div className="ytm-pl-hero-art">
+                  {rows.length >= 4 ? (
+                    <div className="ytm-collage">
+                      {rows.slice(0, 4).map((tr) => (
+                        <img
+                          key={tr.id}
+                          src={cover(tr)}
+                          referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            e.currentTarget.src = "/dusk.jpg";
+                            markBadArt(tr.art);
+                          }}
+                          alt=""
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <img
+                      src={cover(rows[0])}
+                      referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        e.currentTarget.src = "/dusk.jpg";
+                        markBadArt(rows[0]?.art);
+                      }}
+                      alt=""
+                    />
+                  )}
+                </div>
+                <div className="ytm-pl-hero-meta">
+                  <button
+                    className="pill ytm-back-all"
+                    aria-label="All playlists"
+                    onClick={() => L("")}
+                  >
+                    <ArrowLeft /> All playlists
+                  </button>
+                  <h2>{list}</h2>
+                  <p className="ytm-pl-sub">
+                    Playlist · {rows.length}{" "}
+                    {rows.length === 1 ? "track" : "tracks"}
+                    {activePlaylistTotalSec > 0
+                      ? " · " + clock(activePlaylistTotalSec)
+                      : ""}
+                  </p>
+                  <div className="playlist-toolbar">
+                    {rows.length > 0 && (
+                      <>
+                        <button
+                          className="pill primary"
+                          onClick={() => play(rows[0], rows)}
+                        >
+                          <Play fill="currentColor" /> Play
+                        </button>
+                        <button
+                          className="pill"
+                          onClick={() => {
+                            patch({ shuffle: true });
+                            const idx = Math.floor(Math.random() * rows.length);
+                            play(rows[idx], rows);
+                          }}
+                        >
+                          <Shuffle /> Shuffle
+                        </button>
+                      </>
+                    )}
+                    <button
+                      className="pill"
+                      onClick={() =>
+                        setModal({
+                          type: "renamePlaylist",
+                          oldName: list,
+                          newName: list,
+                          error: "",
+                        })
+                      }
+                    >
+                      <Pencil /> Rename
+                    </button>
+                    <button
+                      className="pill danger"
+                      onClick={() =>
+                        setModal({ type: "deletePlaylist", name: list })
+                      }
+                    >
+                      <Trash2 /> Delete
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+
+        {page === 6 ? (
+          <div className="settings-card">
+            <h3>{cloud ? "Cloud library" : "Connect your library"}</h3>
+            {cloud ? (
+              <div className="settings-actions">
+                <button
+                  className="pill primary"
+                  disabled={syncing}
+                  onClick={syncDriveNow}
+                >
+                  <RefreshCw className={syncing ? "spin" : ""} />
+                  {syncing ? "Syncing…" : "Sync Drive"}
+                </button>
+                <button
+                  className="pill"
+                  onClick={() =>
+                    api("logout", {})
+                      .then(async () => {
+                        preloadRun.current?.abort.abort();
+                        audioCache.current.clear();
+                        localStorage.removeItem("still:signedIn");
+                        await del("cloud:tracks").catch(() => {});
+                        history.replaceState(null, "", "#home");
+                        location.reload();
+                      })
+                      .catch((e) =>
+                        M(e instanceof Error ? e.message : String(e)),
+                      )
+                  }
+                >
+                  Sign out
+                </button>
+              </div>
+            ) : (
+              <form
+                noValidate
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const form = e.currentTarget;
+                  const data = Object.fromEntries(new FormData(form)) as {
+                    email?: string;
+                    password?: string;
+                  };
+                  const email = data.email?.trim() || "";
+                  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+                    M("Enter a valid Supabase email address.");
+                    return;
+                  }
+                  if (!data.password) {
+                    M("Enter your password.");
+                    return;
+                  }
+                  setSigningIn(true);
+                  M("");
+                  api("login", { email, password: data.password })
+                    .then(() => {
+                      localStorage.setItem("still:signedIn", "1");
+                      history.replaceState(null, "", "#home");
+                      location.reload();
+                    })
+                    .catch((err) => {
+                      setSigningIn(false);
+                      M(err instanceof Error ? err.message : String(err));
+                    });
+                }}
+              >
+                <input
+                  required
+                  name="email"
+                  type="email"
+                  placeholder="Supabase email"
+                  autoComplete="email"
+                  onChange={() => msg && M("")}
+                />
+                <input
+                  required
+                  name="password"
+                  type="password"
+                  placeholder="Password"
+                  autoComplete="current-password"
+                  onChange={() => msg && M("")}
+                />
+                <button className="pill primary" disabled={signingIn}>
+                  {signingIn ? "Signing in…" : "Sign in"}
+                </button>
+              </form>
+            )}
+            <p>
+              Signed-in uploads go to STILL Music on Google Drive (150 MB per
+              file) and support MP3, WAV, M4A, AAC, and FLAC. Signed-out
+              imports, playlists and playback preferences stay in this browser.
+            </p>
+            {cloud && localTracks.length > 0 && (
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  checked={showLocal}
+                  onChange={(e) => setShowLocal(e.target.checked)}
+                />
+                Include {localTracks.length} device-local{" "}
+                {localTracks.length === 1 ? "track" : "tracks"} stored in this
+                browser
+              </label>
+            )}
+          </div>
+        ) : !ready ? (
+          <p className="ytm-loading-copy">Loading library…</p>
+        ) : page === 3 &&
+          !list &&
+          playlistNames.length > 0 ? null : !rows.length ? (
+          <article>
+            <Music2 />
+            <h3>
+              {page === 3 && list
+                ? "This playlist is empty"
+                : page === 1 && searching
+                  ? "Searching MusicBrainz…"
+                  : [
+                      tracks.length
+                        ? "No more Quick Picks yet"
+                        : "No music yet",
+                      trimmedQ ? "No matches yet" : "Search your library",
+                      "Your library is empty",
+                      "Build your first playlist",
+                      "No listening history",
+                      "No requests",
+                      "",
+                      "Your queue is empty",
+                    ][page]}
+            </h3>
+            {page === 0 || page === 2 ? (
+              "Import MP3, FLAC, AAC, M4A or WAV files to get started."
+            ) : page === 3 ? (
+              list ? (
+                "Use + beside any track to add songs to this playlist."
+              ) : (
+                <>
+                  Create a playlist or use + beside a track to add songs.
+                  <button
+                    className="pill"
+                    onClick={() =>
+                      setModal({ type: "createPlaylist", name: "", error: "" })
+                    }
+                  >
+                    <Plus /> Create playlist
+                  </button>
+                </>
+              )
+            ) : page === 5 ? (
+              "Request missing songs from Search."
+            ) : page === 1 ? (
+              cloud ? (
+                "Missing tracks are looked up on MusicBrainz."
+              ) : (
+                "Local search only. Sign in under Settings to look up missing tracks on MusicBrainz."
+              )
+            ) : (
+              "Play a song from your library to begin."
+            )}
+          </article>
+        ) : (
+          <div className={page === 0 ? "ytm-home-grid" : "ytm-track-list"}>
+            {visibleRows.map((x, i) => {
+              const label = showGroupHeaders ? groupLabel(x) : "";
+              const showHeader = showGroupHeaders && label !== prevGroup;
+              if (showHeader) prevGroup = label;
+              return (
+                <div key={x.id}>
+                  {showHeader && <div className="group-head">{label}</div>}
+                  <div
+                    data-queue-id={page === 7 ? x.id : undefined}
+                    className={"row " + (s.id === x.id ? "row-active" : "")}
+                  >
+                    {page === 7 && grip(x.id)}
+                    <button
+                      className={"song " + (s.id === x.id ? "on" : "")}
+                      disabled={!!x.source || page === 5}
+                      onClick={() => play(x, rows)}
+                    >
+                      <span className="thumb-wrap">
+                        <img
+                          src={cover(x)}
+                          loading="lazy"
+                          decoding="async"
+                          referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            e.currentTarget.src = "/dusk.jpg";
+                            markBadArt(x.art);
+                          }}
+                          alt=""
+                        />
+                        {!x.source && page !== 5 && (
+                          <span className="thumb-play" aria-hidden="true">
+                            <Play fill="currentColor" />
+                          </span>
+                        )}
+                      </span>
+                      <span>
+                        {x.title || "Untitled track"}
+                        <small>{x.artist || "Unknown artist"}</small>
+                      </span>
+                    </button>
+                    <span className="album">{x.album}</span>
+                    {page === 5 ? (
+                      "#" + x.id + " · " + x.status
+                    ) : x.source ? (
+                      <button
+                        className="pill"
+                        onClick={() =>
+                          cloud
+                            ? api("request", x)
+                                .then(() => go(5))
+                                .catch((e) =>
+                                  M(e instanceof Error ? e.message : String(e)),
+                                )
+                            : go(6)
+                        }
+                      >
+                        MusicBrainz · Request
+                      </button>
+                    ) : (
+                      <>
+                        <div className="row-actions">
+                          <button
+                            title="Rate or manage song"
+                            aria-label={"Song actions for " + x.title}
+                            onClick={() => openActions(x)}
+                          >
+                            •••
+                          </button>
+                          {page === 7 || page === 3 ? (
+                            <>
+                              {page === 3 && (
+                                <button
+                                  title="Play next"
+                                  aria-label={
+                                    "Play " + (x.title || "track") + " next"
+                                  }
+                                  onClick={() => playNext(x)}
+                                >
+                                  <ListStart />
+                                </button>
+                              )}
+                              <button
+                                title="Move up"
+                                aria-label={
+                                  "Move " + (x.title || "track") + " up"
+                                }
+                                disabled={!i}
+                                onClick={() => move(i, -1)}
+                              >
+                                <ArrowUp />
+                              </button>
+                              <button
+                                title="Move down"
+                                aria-label={
+                                  "Move " + (x.title || "track") + " down"
+                                }
+                                disabled={i === rows.length - 1}
+                                onClick={() => move(i, 1)}
+                              >
+                                <ArrowDown />
+                              </button>
+                              <button
+                                title={
+                                  page === 7
+                                    ? "Remove from queue"
+                                    : "Remove from playlist"
+                                }
+                                aria-label={
+                                  (page === 7
+                                    ? "Remove from queue: "
+                                    : "Remove from playlist: ") +
+                                  (x.title || "track")
+                                }
+                                onClick={() => move(i, 0)}
+                              >
+                                <X />
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                title="Play next"
+                                aria-label={
+                                  "Play " + (x.title || "track") + " next"
+                                }
+                                onClick={() => playNext(x)}
+                              >
+                                <ListStart />
+                              </button>
+                              <button
+                                title="Add to queue"
+                                aria-label={
+                                  "Add " + (x.title || "track") + " to queue"
+                                }
+                                onClick={() => {
+                                  patch({
+                                    queue: Array.from(
+                                      new Set([...s.queue, x.id]),
+                                    ),
+                                  });
+                                  M(
+                                    'Added "' +
+                                      (x.title || "track") +
+                                      '" to queue.',
+                                  );
+                                }}
+                              >
+                                <ListEnd />
+                              </button>
+                              <button
+                                title="Add to playlist"
+                                aria-label={
+                                  "Add " + (x.title || "track") + " to playlist"
+                                }
+                                onClick={() =>
+                                  setModal({
+                                    type: "addToPlaylist",
+                                    track: x,
+                                    newName: "",
+                                    error: "",
+                                  })
+                                }
+                              >
+                                <Plus />
+                              </button>
+                              <button
+                                title="Edit"
+                                aria-label={"Edit " + (x.title || "track")}
+                                onClick={() => openEditModal(x)}
+                              >
+                                <Pencil />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                        <small className="dur">{clock(x.duration)}</small>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {canPaginate && rows.length > limit && (
+          <div className="show-more-wrap">
+            <button className="pill" onClick={() => D(limit + 40)}>
+              Show more ({rows.length - limit} remaining)
+            </button>
+          </div>
+        )}
+      </main>
+
+      {/* Persistent YouTube Music Player Bar + Expanded Now Playing View */}
+      <footer className={full ? "full" : ""}>
+        {full && (
+          <div className="ytm-full-stage">
+            <div className="ytm-full-head">
+              <button
+                className="ytm-icon-btn"
+                aria-label="Collapse player"
+                onClick={() => F(false)}
+              >
+                <ChevronDown />
+              </button>
+              <span className="ytm-full-badge">Now playing</span>
+              <button className="ytm-close-txt" onClick={() => F(false)}>
+                <X /> Close
+              </button>
+            </div>
+            <div className="ytm-full-split">
+              <div className="ytm-full-art-col">
+                {t ? (
+                  <img
+                    className="ytm-full-cover"
+                    src={cover(t)}
+                    referrerPolicy="no-referrer"
+                    onError={(e) => {
+                      e.currentTarget.src = "/dusk.jpg";
+                      markBadArt(t.art);
+                    }}
+                    alt=""
+                  />
+                ) : (
+                  <div className="ytm-full-cover ytm-full-empty">
+                    <Music2 />
+                  </div>
+                )}
+              </div>
+              <div className="ytm-full-queue-col">
+                <div className="ytm-full-tabs">
+                  <span className="on">UP NEXT</span>
+                  <small>
+                    {upNextRows.length}{" "}
+                    {upNextRows.length === 1 ? "track" : "tracks"}
+                  </small>
+                </div>
+                <div className="ytm-full-queue-list">
+                  {upNextRows.length ? (
+                    upNextRows.map((qx) => (
+                      <div
+                        className="queue-drag-row"
+                        data-queue-id={qx.id}
+                        key={qx.id}
+                      >
+                        {grip(qx.id)}
+                        <button
+                          key={qx.id}
+                          className={
+                            "ytm-upnext-row " + (qx.id === s.id ? "active" : "")
+                          }
+                          onClick={() => play(qx, upNextRows)}
+                        >
+                          <img
+                            src={cover(qx)}
+                            referrerPolicy="no-referrer"
+                            onError={(e) => {
+                              e.currentTarget.src = "/dusk.jpg";
+                              markBadArt(qx.art);
+                            }}
+                            alt=""
+                          />
+                          <span className="ytm-upnext-meta">
+                            <strong>{qx.title || "Untitled track"}</strong>
+                            <small>{qx.artist || "Unknown artist"}</small>
+                          </span>
+                          <span className="ytm-upnext-dur">
+                            {clock(qx.duration)}
+                          </span>
+                        </button>
+                      </div>
+                    ))
+                  ) : (
+                    <p className="ytm-upnext-empty">No tracks in queue yet.</p>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Top-Edge Red Progress Scrubber */}
+        <div className="seek" style={seekStyle}>
+          <span className="seek-time">{clock(time)}</span>
+          <input
+            aria-label="Seek"
+            type="range"
+            disabled={!t}
+            value={Math.min(time, duration || 1)}
+            max={duration || 1}
+            step=".1"
+            onChange={(e) => {
+              const nextTime = Number(e.target.value);
+              H(nextTime);
+              const el = audio.current;
+              if (!el) return;
+              if (el.readyState >= 1) {
+                el.currentTime = nextTime;
+                localStorage.setItem(posKey(cloud), String(nextTime));
+              } else {
+                pendingSeek.current = nextTime;
+              }
+            }}
+          />
+          <span className="seek-time">{clock(duration)}</span>
+        </div>
+
+        <div className="ytm-bar-inner">
+          <div className="transport">
+            {controls}
+            <span className="ytm-bar-clock">
+              {clock(time)} / {clock(duration)}
+            </span>
+          </div>
+
+          <div className="ytm-center-track">
+            <button className="song" onClick={() => F(!full)}>
+              {t ? (
+                <img
+                  src={cover(t)}
+                  referrerPolicy="no-referrer"
+                  onError={(e) => {
+                    e.currentTarget.src = "/dusk.jpg";
+                    markBadArt(t.art);
+                  }}
+                  alt=""
+                />
+              ) : (
+                <Music2 />
+              )}
+              <span>
+                {t ? t.title || "Untitled track" : "Nothing playing"}
+                <small>
+                  {t
+                    ? [t.artist || "Unknown artist", t.album, t.year]
+                        .filter(Boolean)
+                        .join(" • ")
+                    : "Select a track"}
+                </small>
+              </span>
+            </button>
+            {t && (
+              <button
+                className="ytm-bar-add"
+                title="Add current track to playlist"
+                aria-label="Add current track to playlist"
+                onClick={() =>
+                  setModal({
+                    type: "addToPlaylist",
+                    track: t,
+                    newName: "",
+                    error: "",
+                  })
+                }
+              >
+                <Plus />
+              </button>
+            )}
+          </div>
+
+          <div className="tools">
+            <button
+              className="auto-btn"
+              aria-pressed={s.auto}
+              onClick={() => patch({ auto: !s.auto })}
+            >
+              Autoplay{" "}
+              <b className={s.auto ? "on" : ""}>{s.auto ? "On" : "Off"}</b>
+            </button>
+            <button
+              className="mute-btn"
+              title={s.volume === 0 ? "Unmute" : "Mute"}
+              aria-label={s.volume === 0 ? "Unmute" : "Mute"}
+              onClick={() =>
+                patch({
+                  volume: s.volume === 0 ? lastVol.current || 0.8 : 0,
+                })
+              }
+            >
+              {s.volume === 0 ? <VolumeX /> : <Volume2 />}
+            </button>
+            <input
+              type="range"
+              aria-label="Volume"
+              step=".01"
+              max="1"
+              value={s.volume}
+              onChange={(e) => patch({ volume: +e.target.value })}
+            />
+            <button
+              title="Queue"
+              aria-label="Queue"
+              aria-pressed={page === 7}
+              className={page === 7 ? "on" : ""}
+              onClick={toggleQueue}
+            >
+              <ListMusic />
+            </button>
+            <button
+              className="ytm-expand-btn"
+              aria-label={full ? "Minimize player" : "Expand player"}
+              onClick={() => F(!full)}
+            >
+              {full ? <ChevronDown /> : <ChevronUp />}
+            </button>
+          </div>
+        </div>
+      </footer>
+
+      {modal && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setModal(null);
+          }}
+        >
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="modal-title"
+          >
+            <div className="modal-head">
+              <h3 id="modal-title">
+                {modal.type === "editTrack"
+                  ? "Edit track"
+                  : modal.type === "addToPlaylist"
+                    ? "Add to playlist"
+                    : modal.type === "createPlaylist"
+                      ? "New playlist"
+                      : modal.type === "renamePlaylist"
+                        ? "Rename playlist"
+                        : "Delete playlist"}
+              </h3>
+              <button aria-label="Close dialog" onClick={() => setModal(null)}>
+                <X />
+              </button>
+            </div>
+
+            {modal.type === "editTrack" && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  saveEditModal();
+                }}
+              >
+                <label>
+                  Title
+                  <input
+                    autoFocus
+                    value={modal.title}
+                    onChange={(e) =>
+                      setModal({ ...modal, title: e.target.value, error: "" })
+                    }
+                  />
+                </label>
+                <label>
+                  Artist
+                  <input
+                    value={modal.artist}
+                    onChange={(e) =>
+                      setModal({ ...modal, artist: e.target.value, error: "" })
+                    }
+                  />
+                </label>
+                <label>
+                  Album
+                  <input
+                    value={modal.album}
+                    onChange={(e) =>
+                      setModal({ ...modal, album: e.target.value })
+                    }
+                  />
+                </label>
+                <label>
+                  Genre
+                  <input
+                    value={modal.genre}
+                    onChange={(e) =>
+                      setModal({ ...modal, genre: e.target.value })
+                    }
+                  />
+                </label>
+                <label>
+                  Year
+                  <input
+                    value={modal.year}
+                    onChange={(e) =>
+                      setModal({ ...modal, year: e.target.value })
+                    }
+                  />
+                </label>
+                <label>
+                  Artwork HTTPS URL (blank keeps existing)
+                  <input
+                    placeholder="https://..."
+                    value={modal.art}
+                    disabled={modal.clearArt}
+                    onChange={(e) =>
+                      setModal({ ...modal, art: e.target.value, error: "" })
+                    }
+                  />
+                </label>
+                {modal.track.art && (
+                  <label className="check-row">
+                    <input
+                      type="checkbox"
+                      checked={modal.clearArt}
+                      onChange={(e) =>
+                        setModal({
+                          ...modal,
+                          clearArt: e.target.checked,
+                          error: "",
+                        })
+                      }
+                    />
+                    Remove custom artwork
+                  </label>
+                )}
+                {modal.error && (
+                  <div role="alert" className="field-err">
+                    {modal.error}
+                  </div>
+                )}
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="pill"
+                    onClick={() => setModal(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="pill primary"
+                    disabled={modal.saving}
+                  >
+                    {modal.saving ? "Saving…" : "Save"}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {modal.type === "addToPlaylist" && (
+              <div>
+                <small>
+                  {modal.track.title || "Untitled track"} ·{" "}
+                  {modal.track.artist || "Unknown artist"}
+                </small>
+                {playlistNames.length > 0 && (
+                  <div className="playlist-pick-list">
+                    {playlistNames.map((name) => {
+                      const has = (s.lists[name] || []).includes(
+                        modal.track.id,
+                      );
+                      return (
+                        <button
+                          key={name}
+                          type="button"
+                          className="playlist-pick"
+                          onClick={() => {
+                            if (has) {
+                              patch({
+                                lists: {
+                                  ...s.lists,
+                                  [name]: (s.lists[name] || []).filter(
+                                    (id) => id !== modal.track.id,
+                                  ),
+                                },
+                              });
+                            } else {
+                              addTrackToPlaylist(name, modal.track.id);
+                            }
+                          }}
+                        >
+                          <span>
+                            {name} ({resolve(s.lists[name] || []).length})
+                          </span>
+                          {has ? <Check className="on" /> : <Plus />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const trimmed = modal.newName.trim();
+                    if (!trimmed) {
+                      setModal({
+                        ...modal,
+                        error: "Enter a playlist name.",
+                      });
+                      return;
+                    }
+                    if (!addTrackToPlaylist(trimmed, modal.track.id)) {
+                      setModal({
+                        ...modal,
+                        error: "Invalid playlist name.",
+                      });
+                      return;
+                    }
+                    setModal(null);
+                  }}
+                >
+                  <label>
+                    Or create a new playlist
+                    <input
+                      autoFocus
+                      placeholder="Playlist name"
+                      value={modal.newName}
+                      onChange={(e) =>
+                        setModal({
+                          ...modal,
+                          newName: e.target.value,
+                          error: "",
+                        })
+                      }
+                    />
+                  </label>
+                  {modal.error && (
+                    <div role="alert" className="field-err">
+                      {modal.error}
+                    </div>
+                  )}
+                  <div className="modal-actions">
+                    <button
+                      type="button"
+                      className="pill"
+                      onClick={() => setModal(null)}
+                    >
+                      Done
+                    </button>
+                    <button type="submit" className="pill primary">
+                      Create & add
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {modal.type === "createPlaylist" && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const err = createPlaylist(modal.name);
+                  if (err) setModal({ ...modal, error: err });
+                  else setModal(null);
+                }}
+              >
+                <label>
+                  Playlist name
+                  <input
+                    autoFocus
+                    placeholder="My playlist"
+                    value={modal.name}
+                    onChange={(e) =>
+                      setModal({ ...modal, name: e.target.value, error: "" })
+                    }
+                  />
+                </label>
+                {modal.error && (
+                  <div role="alert" className="field-err">
+                    {modal.error}
+                  </div>
+                )}
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="pill"
+                    onClick={() => setModal(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button type="submit" className="pill primary">
+                    Create
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {modal.type === "renamePlaylist" && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const err = renamePlaylist(modal.oldName, modal.newName);
+                  if (err) setModal({ ...modal, error: err });
+                  else setModal(null);
+                }}
+              >
+                <label>
+                  Playlist name
+                  <input
+                    autoFocus
+                    value={modal.newName}
+                    onChange={(e) =>
+                      setModal({ ...modal, newName: e.target.value, error: "" })
+                    }
+                  />
+                </label>
+                {modal.error && (
+                  <div role="alert" className="field-err">
+                    {modal.error}
+                  </div>
+                )}
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="pill"
+                    onClick={() => setModal(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button type="submit" className="pill primary">
+                    Save
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {modal.type === "deletePlaylist" && (
+              <div>
+                <p>
+                  Delete playlist <b>{modal.name}</b>? Tracks in your library
+                  will not be deleted.
+                </p>
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="pill"
+                    onClick={() => setModal(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="pill danger"
+                    onClick={() => {
+                      deletePlaylist(modal.name);
+                      setModal(null);
+                    }}
+                  >
+                    Delete playlist
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

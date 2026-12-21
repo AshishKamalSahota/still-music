@@ -317,7 +317,10 @@ export default function App() {
     [queueSource, setQueueSource] = useState("Auto-play mix"),
     [queueChip, setQueueChip] = useState("All"),
     [playerTab, setPlayerTab] = useState<"upnext" | "related">("upnext"),
-    [searchTab, setSearchTab] = useState<"library" | "musicbrainz">("library"),
+    [searchTab, setSearchTab] = useState<"library" | "spotify">("library"),
+    [addStatus, setAddStatus] = useState<
+      Record<string, "adding" | "uploaded" | "exists" | "failed">
+    >({}),
     [quickPicksPage, setQuickPicksPage] = useState(0),
     [mobileSheet, setMobileSheet] = useState<"player" | "queue">("player"),
     [stageMounted, setStageMounted] = useState(false),
@@ -1889,10 +1892,42 @@ export default function App() {
     [tracks, q, trimmedQ],
   );
 
-  function searchMusicBrainzNow() {
-    if (!cloud || trimmedQ.length < 2 || searching) return;
+  function mapSpotifyItems(items: unknown): Track[] {
+    if (!Array.isArray(items)) return [];
+    return items
+      .filter((item): item is Record<string, unknown> => !!item && typeof item === "object")
+      .map((item) => {
+        const trackId = String(item.trackId || "");
+        const durationMs = Number(item.durationMs || 0);
+        return {
+          id: trackId,
+          title: String(item.title || "Untitled track"),
+          artist: String(item.artist || "Unknown artist"),
+          album: item.album ? String(item.album) : "",
+          art: item.art ? String(item.art) : undefined,
+          duration: durationMs > 0 ? Math.round(durationMs / 1000) : undefined,
+          source: "spotify:" + trackId,
+        };
+      })
+      .filter((t) => !!t.id);
+  }
+
+  function searchSpotifyNow() {
+    if (trimmedQ.length < 2 || searching) return;
     setSearching(true);
-    api("search=" + encodeURIComponent(q.trim()))
+    fetch("/api/spotify-search?q=" + encodeURIComponent(q.trim()), {
+      cache: "no-store",
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          throw new Error(
+            (data && typeof data.error === "string" && data.error) ||
+              "Spotify search unavailable",
+          );
+        }
+        return mapSpotifyItems(data);
+      })
       .then((rows) => {
         E(rows);
         M("");
@@ -1901,17 +1936,73 @@ export default function App() {
       .finally(() => setSearching(false));
   }
 
+  async function addSpotifyTrack(x: Track) {
+    const id = x.id;
+    if (!id || addStatus[id] === "adding") return;
+    setAddStatus((cur) => ({ ...cur, [id]: "adding" }));
+    try {
+      const res = await fetch("/api/add-track", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          trackId: id,
+          title: x.title || "Untitled track",
+          artist: x.artist || "Unknown artist",
+        }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        status?: string;
+        error?: string;
+        retryable?: boolean;
+      } | null;
+      if (res.ok && data?.status === "uploaded") {
+        setAddStatus((cur) => ({ ...cur, [id]: "uploaded" }));
+        M('Uploaded "' + (x.title || "track") + '" to STILL Music.');
+      } else if (res.ok && data?.status === "already_exists") {
+        setAddStatus((cur) => ({ ...cur, [id]: "exists" }));
+        M('"' + (x.title || "Track") + '" is already in your library.');
+      } else {
+        setAddStatus((cur) => ({ ...cur, [id]: "failed" }));
+        M(
+          data?.error ||
+            (data?.retryable
+              ? "Music server temporarily unavailable. Please retry."
+              : "Could not add track."),
+        );
+      }
+    } catch {
+      setAddStatus((cur) => ({ ...cur, [id]: "failed" }));
+      M("Network error while adding track. Please try again.");
+    }
+  }
+
   useEffect(() => {
     E([]);
     setSearching(false);
-    if (!cloud || page !== 1 || matches.length || trimmedQ.length < 2) return;
+    if (
+      page !== 1 ||
+      trimmedQ.length < 2 ||
+      (searchTab !== "spotify" && matches.length > 0)
+    )
+      return;
     let active = true;
     const ac = new AbortController();
-    let retryTimer: ReturnType<typeof setTimeout> | undefined;
-
-    const runSearch = (attempt: number) => {
+    const timer = setTimeout(() => {
       setSearching(true);
-      api("search=" + encodeURIComponent(q.trim()), undefined, ac.signal)
+      fetch("/api/spotify-search?q=" + encodeURIComponent(q.trim()), {
+        cache: "no-store",
+        signal: ac.signal,
+      })
+        .then(async (res) => {
+          const data = await res.json().catch(() => null);
+          if (!res.ok) {
+            throw new Error(
+              (data && typeof data.error === "string" && data.error) ||
+                "Spotify search unavailable",
+            );
+          }
+          return mapSpotifyItems(data);
+        })
         .then((rows) => {
           if (active) {
             E(rows);
@@ -1919,25 +2010,18 @@ export default function App() {
             setSearching(false);
           }
         })
-        .catch((e: Error & { status?: number; name?: string }) => {
+        .catch((e: Error & { name?: string }) => {
           if (!active || e.name === "AbortError") return;
-          if (e.status === 429 && attempt === 0) {
-            retryTimer = setTimeout(() => runSearch(1), 1150);
-            return;
-          }
           setSearching(false);
           M(e.message || String(e));
         });
-    };
-
-    const timer = setTimeout(() => runSearch(0), 750);
+    }, 350);
     return () => {
       active = false;
       clearTimeout(timer);
-      if (retryTimer) clearTimeout(retryTimer);
       ac.abort();
     };
-  }, [q, page, cloud, matches.length, trimmedQ]);
+  }, [q, page, searchTab, matches.length, trimmedQ]);
 
   useEffect(() => {
     if (!cloud || page !== 5) return;
@@ -2051,7 +2135,7 @@ export default function App() {
             ? resolve(s.lists[list] || [])
             : []
           : page === 1
-            ? searchTab === "musicbrainz"
+            ? searchTab === "spotify"
               ? external
               : matches.length
                 ? matches
@@ -3305,33 +3389,30 @@ export default function App() {
                     LIBRARY {matches.length ? `(${matches.length})` : ""}
                   </button>
                   <button
-                    className={searchTab === "musicbrainz" ? "on" : ""}
+                    className={searchTab === "spotify" ? "on" : ""}
                     onClick={() => {
-                      setSearchTab("musicbrainz");
-                      if (!external.length && cloud) searchMusicBrainzNow();
+                      setSearchTab("spotify");
+                      if (!external.length) searchSpotifyNow();
                     }}
                   >
-                    MUSICBRAINZ{" "}
-                    {external.length ? `(${external.length})` : ""}
+                    SPOTIFY {external.length ? `(${external.length})` : ""}
                   </button>
                 </div>
 
                 <div className="ytm-search-meta">
                   <span>
-                    {searchTab === "musicbrainz"
+                    {searchTab === "spotify"
                       ? searching
-                        ? "Searching MusicBrainz…"
+                        ? "Searching Spotify…"
                         : external.length
-                          ? `${external.length} MusicBrainz results`
-                          : cloud
-                            ? "No MusicBrainz results"
-                            : "Sign in under Settings to search MusicBrainz"
+                          ? `${external.length} Spotify results`
+                          : "No Spotify results"
                       : matches.length
                         ? `${matches.length} ${matches.length === 1 ? "match" : "matches"} in library`
                         : searching
-                          ? "Searching MusicBrainz…"
+                          ? "Searching Spotify…"
                           : external.length
-                            ? `${external.length} MusicBrainz results`
+                            ? `${external.length} Spotify results`
                             : "No library matches"}
                   </span>
                 </div>
@@ -3832,7 +3913,7 @@ export default function App() {
               {page === 3 && list
                 ? "This playlist is empty"
                 : page === 1 && searching
-                  ? "Searching MusicBrainz…"
+                  ? "Searching Spotify…"
                   : [
                       tracks.length
                         ? "No more Quick Picks yet"
@@ -3867,11 +3948,7 @@ export default function App() {
             ) : page === 5 ? (
               "Request missing songs from Search."
             ) : page === 1 ? (
-              cloud ? (
-                "Missing tracks are looked up on MusicBrainz."
-              ) : (
-                "Local search only. Sign in under Settings to look up missing tracks on MusicBrainz."
-              )
+              "Missing tracks are looked up on Spotify."
             ) : (
               "Play a song from your library to begin."
             )}
@@ -3977,24 +4054,48 @@ export default function App() {
                       {page === 5 ? (
                         "#" + x.id + " · " + x.status
                       ) : x.source ? (
-                        <button
-                          className="pill"
-                          onClick={() =>
-                            cloud
-                              ? api("request", x)
-                                  .then(() => go(5))
-                                  .catch((e) =>
-                                    M(
-                                      e instanceof Error
-                                        ? e.message
-                                        : String(e),
-                                    ),
-                                  )
-                              : go(6)
-                          }
-                        >
-                          MusicBrainz · Request
-                        </button>
+                        (() => {
+                          const st = addStatus[x.id];
+                          return (
+                            <button
+                              type="button"
+                              className={
+                                "pill " +
+                                (st === "uploaded" || st === "exists"
+                                  ? "primary"
+                                  : "")
+                              }
+                              disabled={
+                                st === "adding" ||
+                                st === "uploaded" ||
+                                st === "exists"
+                              }
+                              onClick={() => addSpotifyTrack(x)}
+                            >
+                              {st === "adding" ? (
+                                <>
+                                  <Loader2 className="spin" /> Adding…
+                                </>
+                              ) : st === "uploaded" ? (
+                                <>
+                                  <Check /> Uploaded
+                                </>
+                              ) : st === "exists" ? (
+                                <>
+                                  <Check /> Already exists
+                                </>
+                              ) : st === "failed" ? (
+                                <>
+                                  <Plus /> Retry
+                                </>
+                              ) : (
+                                <>
+                                  <Plus /> Add
+                                </>
+                              )}
+                            </button>
+                          );
+                        })()
                       ) : (
                         <>
                           <div className="row-actions">

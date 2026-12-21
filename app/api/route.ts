@@ -1,5 +1,7 @@
 import { upload } from "../upload";
-import { runDriveScanOnce } from "../workerBridge";
+import { runDriveScanOnce } from "../driveScan";
+import { after } from "next/server";
+export const maxDuration = 90;
 import { cookies } from "next/headers";
 import { createClient } from "@supabase/supabase-js";
 import { drive } from "../storage";
@@ -44,7 +46,12 @@ function sanitizeUserStateBody(body: Record<string, unknown>, userId: string) {
   const lists: Record<string, string[]> = {};
   for (const [k, v] of Object.entries(rawLists)) {
     const name = k.trim();
-    if (!name || name === "__proto__" || name === "constructor" || name === "prototype")
+    if (
+      !name ||
+      name === "__proto__" ||
+      name === "constructor" ||
+      name === "prototype"
+    )
       continue;
     lists[name] = stripLocalIds(v);
   }
@@ -88,8 +95,7 @@ function sanitizeUserStateBody(body: Record<string, unknown>, userId: string) {
     avoid: stripLocalIds(rawPrefs.avoid),
   };
   const rawPos = Number(body.position);
-  const position =
-    Number.isFinite(rawPos) && rawPos >= 0 ? rawPos : 0;
+  const position = Number.isFinite(rawPos) && rawPos >= 0 ? rawPos : 0;
   const queue_source =
     typeof body.queue_source === "string" && body.queue_source.trim()
       ? body.queue_source.trim().slice(0, 120)
@@ -280,6 +286,25 @@ async function handle(r: Request) {
     );
   }
   if (!ok || !db) return fail("Sign in under Settings", 401);
+  if (!post && p.has("avatar")) {
+    const { data, error } = await db
+      .from("account_photo")
+      .select("jpeg_base64")
+      .eq("user_id", env.OWNER_ID)
+      .maybeSingle();
+    if (error || !data)
+      return fail("Profile photo unavailable", error ? 503 : 404);
+    return new Response(
+      new Uint8Array(Buffer.from(data.jpeg_base64, "base64")),
+      {
+        headers: {
+          "Content-Type": "image/jpeg",
+          "Cache-Control": "private, no-store",
+          "X-Content-Type-Options": "nosniff",
+        },
+      },
+    );
+  }
   if (p.has("state")) {
     if (post) {
       const payload = sanitizeUserStateBody(
@@ -308,10 +333,35 @@ async function handle(r: Request) {
       { headers: { "Cache-Control": "private, no-store" } },
     );
   }
-  if (uploading) return upload(r);
+  if (uploading) return upload(r, db);
   if (post && p.has("scan")) {
-    const scanned = await runDriveScanOnce();
-    return Response.json({ ok: true, scanned });
+    const job = runDriveScanOnce(db);
+    after(async () => {
+      await job.catch(() => console.warn("Drive scan failed"));
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        job,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), 6500);
+        }),
+      ]);
+      if (!result)
+        return Response.json(
+          { ok: true, scanned: false, processing: true },
+          { status: 202 },
+        );
+      return Response.json({
+        ok: true,
+        scanned: result.failed === 0 && result.added === result.discovered,
+        ...result,
+      });
+    } catch {
+      return fail("Could not sync Google Drive", 502);
+    } finally {
+      clearTimeout(timer);
+    }
   }
   if (post) {
     const title = String(b.title || "").trim();
@@ -347,7 +397,11 @@ async function handle(r: Request) {
   }
   if (p.has("art")) {
     const id = p.get("art") || "";
-    const { data } = await db.from("tracks").select("art").eq("id", id).single();
+    const { data } = await db
+      .from("tracks")
+      .select("art")
+      .eq("id", id)
+      .single();
     if (!data) return fail("Unknown track", 404);
     const art = typeof data.art === "string" ? data.art.trim() : "";
     if (!art) return Response.redirect(new URL("/dusk.jpg", u), 302);
@@ -452,7 +506,9 @@ async function handle(r: Request) {
       .range(offset, offset + pageSize - 1);
     return error
       ? fail("Library unavailable", 503)
-      : Response.json(data, { headers: { "Cache-Control": "private, no-store" } });
+      : Response.json(data, {
+          headers: { "Cache-Control": "private, no-store" },
+        });
   }
   const { data, error } = await db
     .from("tracks")

@@ -9,6 +9,7 @@ import {
 } from "react";
 import { get, set, del, keys } from "idb-keyval";
 import { searchLibrary } from "./search";
+import { dialScores, rankSpeedDial } from "./speedDial";
 import {
   House,
   Search,
@@ -318,6 +319,15 @@ export default function App() {
     [playerTab, setPlayerTab] = useState<"upnext" | "related">("upnext"),
     [searchTab, setSearchTab] = useState<"library" | "musicbrainz">("library"),
     [quickPicksPage, setQuickPicksPage] = useState(0),
+    [mobileSheet, setMobileSheet] = useState<"player" | "queue">("player"),
+    [stageMounted, setStageMounted] = useState(false),
+    [stageOpen, setStageOpen] = useState(false),
+    [dragX, setDragX] = useState(0),
+    [dragY, setDragY] = useState(0),
+    [trackAnim, setTrackAnim] = useState<"" | "next" | "prev">(""),
+    [draggingId, setDraggingId] = useState(""),
+    [dragOffsetY, setDragOffsetY] = useState(0),
+    [dialSnapshot, setDialSnapshot] = useState(() => dialScores(emptyPrefs)),
     [prefs, setPrefs] = useState({
       likes: [] as string[],
       dislikes: [] as string[],
@@ -332,6 +342,20 @@ export default function App() {
     input = useRef<HTMLInputElement>(null),
     searchInputRef = useRef<HTMLInputElement>(null),
     mixesShelfRef = useRef<HTMLDivElement>(null),
+    swipeStart = useRef<{
+      x: number;
+      y: number;
+      zone: "mini" | "player" | "queue";
+      scrollTop: number;
+    } | null>(null),
+    suppressMiniClick = useRef(false),
+    dragRow = useRef<{
+      id: string;
+      startY: number;
+      lastY: number;
+      active: boolean;
+      moved: boolean;
+    } | null>(null),
     resume = useRef(false),
     pendingSeek = useRef<number | null>(null),
     restoredPos = useRef(0),
@@ -539,11 +563,11 @@ export default function App() {
     setSyncing(true);
     M("Syncing library with Google Drive…");
     try {
-      await api("scan", {});
+      const scan = await api("scan", {});
       const all = await fetchAllCloudTracks();
       setCloudTracks(all);
       set("cloud:tracks", all).catch(() => {});
-      M("Library synced with Drive (" + all.length + " tracks).");
+      M(scan.processing ? "Drive scan running. Refresh again shortly." : scan.scanned ? "Library synced with Drive (" + all.length + " tracks)." : "Some files are still pending. Sync again to retry.");
     } catch (e) {
       M(e instanceof Error ? e.message : "Could not sync Drive right now.");
     } finally {
@@ -690,6 +714,7 @@ export default function App() {
     skipNextCloudPush.current = true;
     S(nextState);
     setPrefs(nextPrefs);
+
     localStorage.setItem("still:cloud", JSON.stringify(nextState));
     localStorage.setItem("still-dial", JSON.stringify(nextPrefs));
     if (
@@ -766,6 +791,11 @@ export default function App() {
         C(true);
         if (initRes.userState) {
           applyCloudUserState(initRes.userState, true);
+          const initialPrefs = initRes.userState.prefs;
+          setDialSnapshot(dialScores({
+            counts: initialPrefs?.counts ?? {},
+            likes: Array.isArray(initialPrefs?.likes) ? initialPrefs.likes : [],
+          }));
         } else {
           const loadedState = readState(true);
           const localPrefs =
@@ -779,6 +809,7 @@ export default function App() {
             S(loadedState);
           }
           setPrefs(mergedPrefs);
+          setDialSnapshot(dialScores(mergedPrefs));
           await pushCloudState(false, localPos, loadedState, mergedPrefs);
         }
         cloudStateReady.current = true;
@@ -1500,19 +1531,50 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (!navigator.mediaSession || !t) return;
-    navigator.mediaSession.metadata = new MediaMetadata({
+    const session = navigator.mediaSession;
+    if (!session) return;
+    if (!t) {
+      session.metadata = null;
+      return;
+    }
+    session.metadata = new MediaMetadata({
       title: t.title || "Untitled track",
       artist: t.artist || "Unknown artist",
       album: t.album || "",
       artwork: [{ src: cover(t) }],
     });
-    navigator.mediaSession.setActionHandler("nexttrack", () => step(1));
-    navigator.mediaSession.setActionHandler("previoustrack", () => step(-1));
-    navigator.mediaSession.setActionHandler("play", () => play(t));
-    navigator.mediaSession.setActionHandler("pause", () =>
-      audio.current!.pause(),
-    );
+  }, [t?.id, t?.title, t?.artist, t?.album, t?.art, badArt]);
+
+  useEffect(() => {
+    const session = navigator.mediaSession;
+    if (!session) return;
+    session.playbackState = !t ? "none" : playing ? "playing" : "paused";
+    return () => { session.playbackState = "none"; };
+  }, [playing, t?.id]);
+
+  useEffect(() => {
+    const session = navigator.mediaSession;
+    if (!session || !t) return;
+    const registered: MediaSessionAction[] = [];
+    function bind(action: MediaSessionAction, handler: MediaSessionActionHandler) {
+      try {
+        session.setActionHandler(action, handler);
+        registered.push(action);
+      } catch { /* Some browsers expose only the basic transport controls. */ }
+    }
+    bind("nexttrack", () => step(1));
+    bind("previoustrack", () => step(-1));
+    bind("play", () => play(t));
+    bind("pause", () => audio.current?.pause());
+    bind("seekto", ({ seekTime }) => {
+      const player = audio.current;
+      if (player && seekTime != null && Number.isFinite(player.duration)) {
+        player.currentTime = Math.max(0, Math.min(player.duration, seekTime));
+      }
+    });
+    return () => {
+      for (const action of registered) session.setActionHandler(action, null);
+    };
   }, [s, cloudTracks, localTracks, cloud, showLocal, badArt]);
 
   async function add(files: File[]) {
@@ -1920,7 +1982,10 @@ export default function App() {
   };
   useEffect(() => {
     const saved = safeJson<typeof prefs>(localStorage.getItem("still-dial"));
-    if (saved) setPrefs((current) => ({ ...current, ...saved }));
+    if (saved) {
+      setPrefs((current) => ({ ...current, ...saved }));
+      setDialSnapshot(dialScores({ ...emptyPrefs, ...saved }));
+    }
     const query = new URLSearchParams(location.search).get("song");
     if (query) {
       go(1);
@@ -1939,22 +2004,12 @@ export default function App() {
           Number(s.history.includes(b.id)) - Number(s.history.includes(a.id)) ||
           (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0),
       );
-    const eligible = ranked.filter((x) => !prefs.hidden.includes(x.id));
-    const favorites = eligible.filter((x) => prefs.likes.includes(x.id));
-    const dialPool = [
-      ...resolve(prefs.pins).filter((x) => eligible.includes(x)),
-      ...eligible.filter((x) => prefs.counts[x.id] > 0).slice(0, 3),
-      ...favorites,
-      ...eligible,
-    ];
-    const speedDialTracks = Array.from(
-      new Map(dialPool.map((x) => [x.id, x])).values(),
-    ).slice(0, 6);
+    const speedDialTracks = rankSpeedDial(tracks, dialSnapshot, prefs);
     const dialIds = new Set(speedDialTracks.map((x) => x.id));
     const nonDial = ranked.filter((x) => !dialIds.has(x.id));
     const quickPicks = nonDial.length >= 4 ? nonDial : ranked;
     return { speedDialTracks, quickPicks };
-  }, [tracks, prefs, s.history]);
+  }, [tracks, prefs, s.history, dialSnapshot]);
   const listen = useRef({ id: "", pos: 0, seconds: 0, counted: false });
   function recordListen(a: HTMLAudioElement) {
     if (!s.id || a.paused || a.seeking) return;
@@ -2215,6 +2270,109 @@ export default function App() {
   }, [chip]);
 
   useEffect(() => {
+    if (full) {
+      setMobileSheet("player");
+      setStageMounted(true);
+      const id = requestAnimationFrame(() => setStageOpen(true));
+      return () => cancelAnimationFrame(id);
+    }
+    setStageOpen(false);
+    const timer = setTimeout(() => setStageMounted(false), 320);
+    return () => clearTimeout(timer);
+  }, [full]);
+
+  function animatedStep(dir: number) {
+    setTrackAnim(dir > 0 ? "next" : "prev");
+    step(dir);
+    setTimeout(() => setTrackAnim(""), 320);
+  }
+
+  function onPlayerTouchStart(
+    e: React.TouchEvent<HTMLElement>,
+    zone: "mini" | "player" | "queue",
+  ) {
+    if (!e.touches.length || !t) return;
+    const touch = e.touches[0];
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('input[type="range"]') || target?.closest(".queue-grip"))
+      return;
+    const queueList = target?.closest(".ytm-full-queue-list") as HTMLElement | null;
+    swipeStart.current = {
+      x: touch.clientX,
+      y: touch.clientY,
+      zone,
+      scrollTop: queueList ? queueList.scrollTop : 0,
+    };
+  }
+
+  function onPlayerTouchMove(e: React.TouchEvent<HTMLElement>) {
+    const start = swipeStart.current;
+    if (!start || !e.touches.length) return;
+    const touch = e.touches[0];
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    if (start.zone === "player") {
+      if (Math.abs(dx) > Math.abs(dy)) {
+        setDragX(Math.max(-140, Math.min(140, dx)));
+        setDragY(0);
+      } else {
+        setDragX(0);
+        setDragY(Math.max(-110, Math.min(140, dy)));
+      }
+    } else if (start.zone === "mini" && Math.abs(dx) > Math.abs(dy)) {
+      setDragX(Math.max(-90, Math.min(90, dx)));
+    }
+  }
+
+  function onPlayerTouchEnd(e: React.TouchEvent<HTMLElement>) {
+    const start = swipeStart.current;
+    swipeStart.current = null;
+    setDragX(0);
+    setDragY(0);
+    if (!start || !e.changedTouches.length) return;
+    const touch = e.changedTouches[0];
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+
+    if (start.zone === "mini") {
+      if (dy < -42 && absY > absX) {
+        suppressMiniClick.current = true;
+        setMobileSheet("player");
+        F(true);
+      } else if (dx < -55 && absX > absY) {
+        suppressMiniClick.current = true;
+        animatedStep(1);
+      } else if (dx > 55 && absX > absY) {
+        suppressMiniClick.current = true;
+        animatedStep(-1);
+      }
+      return;
+    }
+
+    if (start.zone === "player") {
+      if (dx < -60 && absX > absY) {
+        animatedStep(1);
+      } else if (dx > 60 && absX > absY) {
+        animatedStep(-1);
+      } else if (dy < -55 && absY > absX) {
+        setPlayerTab("upnext");
+        setMobileSheet("queue");
+      } else if (dy > 65 && absY > absX) {
+        F(false);
+      }
+      return;
+    }
+
+    if (start.zone === "queue") {
+      if (start.scrollTop <= 2 && dy > 65 && absY > absX) {
+        setMobileSheet("player");
+      }
+    }
+  }
+
+  useEffect(() => {
     if (!msg) return;
     const timer = setTimeout(() => M(""), 5000);
     return () => clearTimeout(timer);
@@ -2250,22 +2408,65 @@ export default function App() {
       .sort((a, b) => b.score - a.score)[0]?.x;
   }
   function grip(id: string) {
+    const endDrag = (el: HTMLButtonElement) => {
+      stopHold();
+      dragRow.current = null;
+      setDraggingId("");
+      setDragOffsetY(0);
+      delete el.dataset.active;
+    };
     return (
       <button
+        type="button"
         className="queue-grip"
         title="Hold and drag to reorder"
         aria-label="Drag track to reorder"
         onPointerDown={(e) => {
+          e.stopPropagation();
           const el = e.currentTarget;
-          el.setPointerCapture(e.pointerId);
+          try {
+            el.setPointerCapture(e.pointerId);
+          } catch {
+            // Pointer capture optional on synthetic events.
+          }
           el.dataset.active = "";
+          const startY = e.clientY;
+          dragRow.current = {
+            id,
+            startY,
+            lastY: startY,
+            active: false,
+            moved: false,
+          };
           stopHold();
           hold.current = setTimeout(() => {
+            if (!dragRow.current || dragRow.current.id !== id) return;
+            dragRow.current.active = true;
+            dragRow.current.startY = dragRow.current.lastY;
             el.dataset.active = "yes";
-          }, 220);
+            setDraggingId(id);
+            setDragOffsetY(0);
+            try {
+              navigator.vibrate?.(12);
+            } catch {
+              // Haptic feedback optional.
+            }
+          }, 180);
         }}
         onPointerMove={(e) => {
-          if (!e.currentTarget.dataset.active) return;
+          const drag = dragRow.current;
+          if (!drag || drag.id !== id) return;
+          drag.lastY = e.clientY;
+          if (!drag.active) {
+            if (Math.abs(e.clientY - drag.startY) > 10) {
+              stopHold();
+              dragRow.current = null;
+              delete e.currentTarget.dataset.active;
+            }
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
           const box =
             e.currentTarget.closest(".ytm-full-queue-list") ||
             document.scrollingElement;
@@ -2274,34 +2475,59 @@ export default function App() {
               box === document.scrollingElement
                 ? { top: 0, bottom: innerHeight }
                 : box.getBoundingClientRect();
-            if (e.clientY < rect.top + 65) box.scrollBy(0, -28);
-            if (e.clientY > rect.bottom - 65) box.scrollBy(0, 28);
+            if (e.clientY < rect.top + 64) box.scrollBy(0, -18);
+            if (e.clientY > rect.bottom - 64) box.scrollBy(0, 18);
+          }
+          setDragOffsetY(e.clientY - drag.startY);
+
+          const listRoot =
+            e.currentTarget.closest("#contents") ||
+            e.currentTarget.closest(".ytm-track-list");
+          if (!listRoot) return;
+          const items = Array.from(
+            listRoot.querySelectorAll<HTMLElement>("[data-queue-id]"),
+          );
+          const myEl = items.find((node) => node.dataset.queueId === id);
+          if (!myEl) return;
+          const myRect = myEl.getBoundingClientRect();
+          const currentQueue = [...sRef.current.queue];
+          const fromIdx = currentQueue.indexOf(id);
+          if (fromIdx < 0) return;
+
+          for (const node of items) {
+            const targetId = node.dataset.queueId;
+            if (!targetId || targetId === id) continue;
+            const r = node.getBoundingClientRect();
+            const mid = r.top + r.height / 2;
+            const toIdx = currentQueue.indexOf(targetId);
+            if (toIdx < 0) continue;
+            if (
+              (toIdx > fromIdx && e.clientY > mid) ||
+              (toIdx < fromIdx && e.clientY < mid)
+            ) {
+              currentQueue.splice(fromIdx, 1);
+              currentQueue.splice(toIdx, 0, id);
+              const shift = r.top - myRect.top;
+              drag.startY += shift;
+              setDragOffsetY(e.clientY - drag.startY);
+              patch({ queue: currentQueue });
+              break;
+            }
           }
         }}
         onPointerUp={(e) => {
-          stopHold();
-          const el = e.currentTarget;
-          if (el.dataset.active) {
-            const target = document
-              .elementFromPoint(e.clientX, e.clientY)
-              ?.closest<HTMLElement>("[data-queue-id]")?.dataset.queueId;
-            if (target && target !== id) {
-              const ids = [...s.queue],
-                from = ids.indexOf(id),
-                to = ids.indexOf(target);
-              if (from >= 0 && to >= 0) {
-                ids.splice(from, 1);
-                ids.splice(to, 0, id);
-                patch({ queue: ids });
-              }
+          e.stopPropagation();
+          try {
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
             }
+          } catch {
+            // Safe ignore.
           }
-          delete el.dataset.active;
+          endDrag(e.currentTarget);
         }}
-        onPointerCancel={(e) => {
-          stopHold();
-          delete e.currentTarget.dataset.active;
-        }}
+        onPointerCancel={(e) => endDrag(e.currentTarget)}
+        onContextMenu={(e) => e.preventDefault()}
       >
         ⠿
       </button>
@@ -2716,23 +2942,29 @@ export default function App() {
         </div>
 
         <div className="ytm-top-right">
-          <button
-            className="ytm-mobile-search"
-            aria-label="Search"
-            title="Search"
-            onClick={() => {
-              go(1);
-              setTimeout(() => searchInputRef.current?.focus(), 50);
-            }}
-          >
-            <Search />
-          </button>
+          {page !== 1 && (
+            <button
+              className="ytm-mobile-search"
+              aria-label="Search"
+              title="Search"
+              onClick={() => {
+                go(1);
+                setTimeout(() => searchInputRef.current?.focus(), 50);
+              }}
+            >
+              <Search />
+            </button>
+          )}
           <button
             className="pill ytm-upload-btn"
+            aria-label={cloud ? "Upload music" : "Add music"}
+            title={cloud ? "Upload music" : "Add music"}
             onClick={() => input.current?.click()}
           >
             <Plus />
-            {cloud ? "Upload music" : "Add music"}
+            <span className="ytm-upload-label">
+              {cloud ? "Upload music" : "Add music"}
+            </span>
           </button>
           <button
             className="ytm-icon-btn ytm-hide-mobile"
@@ -2743,12 +2975,17 @@ export default function App() {
             <History />
           </button>
           <button
-            className="ytm-avatar-btn"
+            className="ytm-avatar-btn" style={{position:"relative",borderRadius:"50%",overflow:"hidden"}}
             aria-label="Open Settings"
             title="Account & Settings"
             onClick={() => go(6)}
           >
-            {cloud ? "S" : <Settings />}
+            {cloud ? (
+              <span style={{display:"block",position:"absolute",inset:0,lineHeight:"30px"}}>
+                S
+                <img src="/api?avatar" alt="Profile" style={{position:"absolute",inset:0,width:"100%",height:"100%",objectFit:"contain"}} onError={e=>{e.currentTarget.hidden=true}} />
+              </span>
+            ) : <Settings />}
           </button>
         </div>
       </header>
@@ -3047,6 +3284,16 @@ export default function App() {
                   Q(e.target.value);
                 }}
               />
+              {q && (
+                <button
+                  type="button"
+                  className="ytm-mobile-q-clear"
+                  aria-label="Clear search"
+                  onClick={() => Q("")}
+                >
+                  <X />
+                </button>
+              )}
             </div>
             {trimmedQ && (
               <>
@@ -3956,27 +4203,93 @@ export default function App() {
       </main>
 
       {/* Persistent YouTube Music Player Bar + Expanded Now Playing View */}
-      <footer className={full ? "full" : ""}>
-        {full && (
-          <div className="ytm-full-stage">
+      <footer
+        className={
+          (full ? "full " : "") +
+          (stageMounted ? "ytm-stage-mounted " : "") +
+          (stageOpen ? "ytm-stage-open " : "") +
+          (full
+            ? mobileSheet === "queue"
+              ? "ytm-m-queue"
+              : "ytm-m-player"
+            : "")
+        }
+        onTouchStart={(e) => {
+          if (!full) onPlayerTouchStart(e, "mini");
+        }}
+        onTouchMove={(e) => {
+          if (!full) onPlayerTouchMove(e);
+        }}
+        onTouchEnd={(e) => {
+          if (!full) onPlayerTouchEnd(e);
+        }}
+      >
+        {stageMounted && (
+          <div
+            className={
+              "ytm-full-stage " +
+              (stageOpen ? "open " : "closing ") +
+              (dragY > 0 && mobileSheet === "player" ? "dragging" : "")
+            }
+            onTouchStart={(e) =>
+              onPlayerTouchStart(
+                e,
+                mobileSheet === "queue" ? "queue" : "player",
+              )
+            }
+            onTouchMove={onPlayerTouchMove}
+            onTouchEnd={onPlayerTouchEnd}
+          >
             <div className="ytm-full-head">
               <button
                 className="ytm-icon-btn"
-                aria-label="Collapse player"
-                onClick={() => F(false)}
+                aria-label={
+                  mobileSheet === "queue" ? "Back to player" : "Collapse player"
+                }
+                onClick={() => {
+                  if (
+                    window.innerWidth <= 680 &&
+                    mobileSheet === "queue"
+                  ) {
+                    setMobileSheet("player");
+                  } else {
+                    F(false);
+                  }
+                }}
               >
                 <ChevronDown />
               </button>
-              <span className="ytm-full-badge">Now playing</span>
+              <span className="ytm-full-badge">
+                {mobileSheet === "queue" ? "Up next" : "Now playing"}
+              </span>
               <button className="ytm-close-txt" onClick={() => F(false)}>
                 <X /> Close
               </button>
             </div>
             <div className="ytm-full-split">
-              <div className="ytm-full-art-col">
+              <div
+                className="ytm-full-art-col"
+                style={
+                  dragX !== 0 || (dragY !== 0 && mobileSheet === "player")
+                    ? {
+                        transform: `translate3d(${dragX}px, ${Math.max(0, dragY) * 0.45}px, 0) scale(${Math.max(0.92, 1 - Math.abs(dragX) / 900)})`,
+                        opacity: Math.max(0.55, 1 - Math.abs(dragX) / 260),
+                        transition: "none",
+                      }
+                    : undefined
+                }
+              >
                 {t ? (
                   <img
-                    className="ytm-full-cover"
+                    key={t.id}
+                    className={
+                      "ytm-full-cover " +
+                      (trackAnim === "next"
+                        ? "ytm-cover-in-next"
+                        : trackAnim === "prev"
+                          ? "ytm-cover-in-prev"
+                          : "")
+                    }
                     src={cover(t)}
                     referrerPolicy="no-referrer"
                     onError={(e) => {
@@ -3991,7 +4304,7 @@ export default function App() {
                   </div>
                 )}
               </div>
-              <div className="ytm-full-queue-col">
+              <div className="ytm-full-queue-col" key={mobileSheet + "-" + playerTab}>
                 <div className="ytm-full-tabs">
                   <button
                     type="button"
@@ -4057,7 +4370,17 @@ export default function App() {
                         {upNextRows.length ? (
                           upNextRows.map((qx) => (
                             <div
-                              className="queue-drag-row"
+                              className={
+                                "queue-drag-row " +
+                                (draggingId === qx.id ? "is-dragging" : "")
+                              }
+                              style={
+                                draggingId === qx.id
+                                  ? {
+                                      transform: `translate3d(0, ${dragOffsetY}px, 0) scale(1.03)`,
+                                    }
+                                  : undefined
+                              }
                               data-queue-id={qx.id}
                               key={qx.id}
                             >
@@ -4219,7 +4542,25 @@ export default function App() {
           </div>
 
           <div className="ytm-center-track">
-            <button className="song" onClick={() => F(!full)}>
+            <button
+              className="song"
+              style={
+                !full && dragX !== 0
+                  ? {
+                      transform: `translate3d(${dragX}px, 0, 0)`,
+                      opacity: Math.max(0.55, 1 - Math.abs(dragX) / 200),
+                      transition: "none",
+                    }
+                  : undefined
+              }
+              onClick={() => {
+                if (suppressMiniClick.current) {
+                  suppressMiniClick.current = false;
+                  return;
+                }
+                F(!full);
+              }}
+            >
               {t ? (
                 <img
                   src={cover(t)}
@@ -4315,6 +4656,31 @@ export default function App() {
             </button>
           </div>
         </div>
+        {full && mobileSheet === "player" && (
+          <div className="ytm-m-sheet-tabs">
+            <span className="ytm-sheet-grab" aria-hidden="true" />
+            <div className="ytm-m-sheet-tab-btns">
+              <button
+                type="button"
+                onClick={() => {
+                  setPlayerTab("upnext");
+                  setMobileSheet("queue");
+                }}
+              >
+                UP NEXT
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPlayerTab("related");
+                  setMobileSheet("queue");
+                }}
+              >
+                RELATED
+              </button>
+            </div>
+          </div>
+        )}
       </footer>
 
       {msg && (

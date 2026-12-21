@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { parseBuffer } from "music-metadata";
 import { oauth } from "./storage";
-import { upsertUploadedTrack } from "./workerBridge";
+import { insertTrack } from "./driveScan";
 const active = new Set<string>();
 const types: Record<string, string> = {
   mp3: "audio/mpeg",
@@ -12,7 +12,7 @@ const types: Record<string, string> = {
   flac: "audio/flac",
 };
 const limit = 150 * 1024 * 1024;
-export async function upload(r: Request) {
+export async function upload(r: Request, db: SupabaseClient) {
   const folder = process.env.DRIVE_FOLDER_ID;
   if (
     !folder ||
@@ -35,7 +35,8 @@ export async function upload(r: Request) {
   let parsedMeta: Awaited<ReturnType<typeof parseBuffer>>;
   try {
     parsedMeta = await parseBuffer(bytes, { mimeType: types[ext] });
-    if (!parsedMeta.format.codec && !parsedMeta.format.sampleRate) throw Error();
+    if (!parsedMeta.format.codec && !parsedMeta.format.sampleRate)
+      throw Error();
   } catch {
     return new Response("Cannot read audio file", { status: 400 });
   }
@@ -106,7 +107,7 @@ export async function upload(r: Request) {
         "Check Drive before retrying. Upload could not be verified.",
         { status: 502 },
       );
-    await writeFile(".still-scan", "1").catch(() => {});
+
     const pic = parsedMeta.common.picture?.[0];
     const artData =
       pic && pic.data.length < 250000
@@ -122,7 +123,7 @@ export async function upload(r: Request) {
       Number.isFinite(parsedMeta.format.duration)
         ? parsedMeta.format.duration
         : 0;
-    const indexed = await upsertUploadedTrack({
+    const indexed = await insertTrack(db, {
       id: file.id,
       digest,
       title,
@@ -132,7 +133,7 @@ export async function upload(r: Request) {
       year,
       art: artData,
       duration,
-    });
+    }).catch(() => false);
     return Response.json({
       id: file.id,
       indexed,

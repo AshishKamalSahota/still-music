@@ -33,7 +33,7 @@ export async function POST(request: Request) {
   if (!request.headers.get("content-type")?.toLowerCase().startsWith("application/json"))
     return fail("JSON required", 415);
 
-  let body: { trackId?: unknown; title?: unknown; artist?: unknown };
+  let body: { trackId?: unknown; title?: unknown; artist?: unknown; art?: unknown };
   try {
     const length = Number(request.headers.get("content-length") || 0);
     if (length > 4096) return fail("Request too large", 413);
@@ -44,7 +44,13 @@ export async function POST(request: Request) {
     return fail("Invalid JSON", 400);
   }
 
-  const { trackId, title, artist } = body || {};
+  const { trackId, title, artist, art } = body || {};
+  const validArt =
+    typeof art === "string" &&
+    art.trim().startsWith("https://") &&
+    art.trim().length <= 500
+      ? art.trim()
+      : undefined;
   if (
     typeof trackId !== "string" ||
     !/^[A-Za-z0-9]{22}$/.test(trackId) ||
@@ -68,6 +74,7 @@ export async function POST(request: Request) {
         trackId,
         title: title.trim(),
         artist: artist.trim(),
+        ...(validArt ? { art: validArt } : {}),
       }),
       redirect: "error",
       cache: "no-store",

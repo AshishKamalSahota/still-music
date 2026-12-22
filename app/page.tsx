@@ -1948,6 +1948,7 @@ export default function App() {
           trackId: id,
           title: x.title || "Untitled track",
           artist: x.artist || "Unknown artist",
+          ...(x.art ? { art: x.art } : {}),
         }),
       });
       const data = (await res.json().catch(() => null)) as {

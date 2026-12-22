@@ -74,6 +74,19 @@ async function scan(db: SupabaseClient) {
       } while (true);
     })(),
   ]);
+  const driveIds = new Set(
+    files
+      .filter((f) => /\.(mp3|aac|wav|flac|m4a)$/i.test(f.name))
+      .map((f) => f.id),
+  );
+  const removedIds =
+    driveIds.size > 0 ? [...ids].filter((id) => !driveIds.has(id)) : [];
+  let removed = 0;
+  for (let i = 0; i < removedIds.length; i += 100) {
+    const batch = removedIds.slice(i, i + 100);
+    const { error } = await db.from("tracks").delete().in("id", batch);
+    if (!error) removed += batch.length;
+  }
   const pending = files.filter((f) => {
     if (
       !f.md5Checksum ||
@@ -140,7 +153,7 @@ async function scan(db: SupabaseClient) {
       failed++;
     }
   }
-  return { added, failed, discovered: pending.length };
+  return { added, removed, failed, discovered: pending.length };
 }
 
 // Only the authenticated owner can start a scan. Concurrent refreshes share it.

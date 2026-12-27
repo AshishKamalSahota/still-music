@@ -62,6 +62,12 @@ export async function GET(request: Request) {
     if (items.length === 0) {
       items = await searchItunes(q);
     }
+    const seen = new Set<string>();
+    items = items.filter((item: { trackId: string }) => {
+      if (!item.trackId || seen.has(item.trackId)) return false;
+      seen.add(item.trackId);
+      return true;
+    });
 
     return Response.json(items, {
       headers: { "Cache-Control": "no-store" },

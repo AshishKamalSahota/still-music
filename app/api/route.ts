@@ -21,6 +21,9 @@ const refreshLocks = new Map<
   }>
 >();
 const knownTracks = new Map<string, number>();
+const artCache = new Map<string, { art: string; exp: number }>();
+const artCacheControl =
+  "private, max-age=604800, stale-while-revalidate=2592000";
 const trackSummaryCols =
   "id,title,artist,album,year,genre,duration,created_at" as const;
 const userStateCols =
@@ -449,15 +452,39 @@ async function handle(r: Request) {
   }
   if (p.has("art")) {
     const id = p.get("art") || "";
-    const { data } = await db
-      .from("tracks")
-      .select("art")
-      .eq("id", id)
-      .single();
-    if (!data) return fail("Unknown track", 404);
-    const art = typeof data.art === "string" ? data.art.trim() : "";
-    if (!art) return Response.redirect(new URL("/dusk.jpg", u), 302);
-    if (/^https:\/\/.+/i.test(art)) return Response.redirect(art, 302);
+    const cached = artCache.get(id);
+    let art = "";
+    if (cached && cached.exp > Date.now()) {
+      art = cached.art;
+    } else {
+      const { data } = await db
+        .from("tracks")
+        .select("art")
+        .eq("id", id)
+        .single();
+      if (!data) return fail("Unknown track", 404);
+      art = typeof data.art === "string" ? data.art.trim() : "";
+      if (artCache.size > 1000) artCache.clear();
+      artCache.set(id, { art, exp: Date.now() + 600_000 });
+    }
+    if (!art) {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: new URL("/dusk.jpg", u).toString(),
+          "Cache-Control": "private, max-age=3600",
+        },
+      });
+    }
+    if (/^https:\/\/.+/i.test(art)) {
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: art,
+          "Cache-Control": artCacheControl,
+        },
+      });
+    }
     const m = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i.exec(
       art,
     );
@@ -465,13 +492,18 @@ async function handle(r: Request) {
       return new Response(Buffer.from(m[2], "base64"), {
         headers: {
           "Content-Type": m[1],
-          "Cache-Control":
-            "private, max-age=86400, stale-while-revalidate=604800",
+          "Cache-Control": artCacheControl,
           "X-Content-Type-Options": "nosniff",
         },
       });
     }
-    return Response.redirect(new URL("/dusk.jpg", u), 302);
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: new URL("/dusk.jpg", u).toString(),
+        "Cache-Control": "private, max-age=3600",
+      },
+    });
   }
   if (p.has("audio")) {
     const id = p.get("audio")!;

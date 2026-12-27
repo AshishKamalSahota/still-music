@@ -3116,6 +3116,587 @@ footer.full .seek {
   }
 }
 
+/* ---------- YouTube Music 1:1 Playlist Detail Page ---------- */
+@media (min-width: 951px) {
+  main.ytm-pl-view {
+    display: block;
+  }
+}
+
+.ytm-pl-two-col {
+  position: relative;
+  grid-column: 1 / -1;
+  width: 100%;
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  gap: 48px;
+  max-width: 1160px;
+  margin: 0 auto;
+  padding: 20px 16px 80px;
+  align-items: start;
+}
+
+.ytm-pl-ambient {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 520px;
+  pointer-events: none;
+  z-index: -1;
+  background: radial-gradient(
+    ellipse 65% 80% at 32% 18%,
+    rgba(96, 62, 46, 0.34) 0%,
+    rgba(28, 22, 20, 0.22) 48%,
+    rgba(3, 3, 3, 0) 100%
+  );
+}
+
+.ytm-pl-left {
+  position: sticky;
+  top: 88px;
+  width: 100%;
+  background: transparent;
+  border: 0;
+  overflow: visible;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 8px 8px 16px;
+}
+
+.ytm-pl-back-top {
+  align-self: flex-start;
+  margin-bottom: 14px;
+  opacity: 0.72;
+}
+
+.ytm-pl-back-top:hover {
+  opacity: 1;
+}
+
+.ytm-pl-left .ytm-pl-hero-art {
+  width: 240px;
+  height: 240px;
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.58);
+  margin-bottom: 18px;
+}
+
+.ytm-pl-title {
+  margin: 0 0 8px;
+  font-size: 28px;
+  line-height: 1.2;
+  font-weight: 700;
+  color: #ffffff;
+  word-break: break-word;
+}
+
+.ytm-pl-owner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 14px;
+  color: #ffffff;
+}
+
+.ytm-pl-owner img {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+.ytm-pl-left .ytm-pl-sub {
+  margin: 1px 0;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.ytm-pl-desc {
+  margin: 10px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.72);
+  max-width: 260px;
+}
+
+.ytm-pl-left .ytm-pl-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 22px;
+  flex-wrap: nowrap;
+}
+
+.ytm-pl-left .ytm-circle-act {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  display: inline-grid;
+  place-items: center;
+  transition: background 0.15s ease, transform 0.15s ease;
+}
+
+.ytm-pl-left .ytm-circle-act:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.ytm-pl-left .ytm-pl-play-circle {
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  background: #ffffff;
+  color: #030303;
+  display: inline-grid;
+  place-items: center;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+  transition: transform 0.15s ease, opacity 0.15s ease;
+}
+
+.ytm-pl-left .ytm-pl-play-circle:hover {
+  transform: scale(1.04);
+}
+
+.ytm-pl-left .ytm-pl-play-circle svg {
+  width: 28px;
+  height: 28px;
+  margin-left: 2px;
+}
+
+.ytm-pl-right {
+  min-width: 0;
+}
+
+.ytm-pl-sort-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  margin-bottom: 10px;
+  padding-left: 6px;
+}
+
+.ytm-pl-sort-label {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: #ffffff;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ytm-pl-sort-label select {
+  background: transparent;
+  background-image: none;
+  border: 0;
+  border-radius: 0;
+  color: rgba(255, 255, 255, 0.88);
+  font: inherit;
+  font-weight: 500;
+  padding: 4px 4px 4px 2px;
+  white-space: nowrap;
+  cursor: pointer;
+  outline: none;
+  color-scheme: dark;
+}
+
+.ytm-pl-sort-label select option {
+  background: #212121;
+  color: #ffffff;
+}
+
+.ytm-pl-tracklist {
+  display: flex;
+  flex-direction: column;
+}
+
+.ytm-pl-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 68px;
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  transition: background 0.12s ease;
+}
+
+.ytm-pl-row:hover,
+.ytm-pl-row.row-active,
+.ytm-pl-row.is-selected {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.ytm-pl-row.is-dragging {
+  z-index: 20;
+  background: #27272d;
+  border-radius: 8px;
+  border-bottom-color: transparent;
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.62),
+    0 0 0 1px rgba(62, 166, 255, 0.45);
+  transition: box-shadow 0.16s ease, background 0.14s ease;
+  will-change: transform;
+}
+
+.ytm-pl-grip {
+  width: 28px;
+  min-width: 28px;
+  opacity: 0.42;
+  transition: opacity 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+
+.ytm-pl-row:hover .ytm-pl-grip,
+.ytm-pl-row.is-dragging .ytm-pl-grip {
+  opacity: 0.95;
+}
+
+.ytm-pl-row-main {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 14px;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ytm-pl-thumb {
+  width: 48px;
+  height: 48px;
+  border-radius: 4px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.ytm-pl-row:hover .ytm-pl-thumb .thumb-play {
+  opacity: 1;
+}
+
+.ytm-pl-row-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 2px;
+}
+
+.ytm-pl-row-text strong {
+  font-size: 14px;
+  font-weight: 600;
+  color: #ffffff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ytm-pl-row.row-active .ytm-pl-row-text strong {
+  color: #ff4e45;
+}
+
+.ytm-pl-row-text small {
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.66);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ytm-pl-row-right {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  padding-left: 8px;
+}
+
+.ytm-pl-rest-like svg {
+  width: 16px;
+  height: 16px;
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.ytm-pl-dur {
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.66);
+  font-variant-numeric: tabular-nums;
+  min-width: 36px;
+  text-align: right;
+}
+
+.ytm-pl-hover-acts {
+  display: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.ytm-pl-hover-acts button {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.82);
+  display: inline-grid;
+  place-items: center;
+}
+
+.ytm-pl-hover-acts button:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.ytm-pl-hover-acts button.active {
+  color: #ffffff;
+}
+
+.ytm-pl-hover-acts svg {
+  width: 18px;
+  height: 18px;
+}
+
+.ytm-pl-check {
+  width: 17px;
+  height: 17px;
+  accent-color: #ffffff;
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 0.12s ease;
+}
+
+.ytm-pl-row:hover .ytm-pl-hover-acts,
+.ytm-pl-row:focus-within .ytm-pl-hover-acts {
+  display: flex;
+}
+
+.ytm-pl-row:hover .ytm-pl-dur,
+.ytm-pl-row:focus-within .ytm-pl-dur,
+.ytm-pl-row:hover .ytm-pl-rest-like,
+.ytm-pl-row:focus-within .ytm-pl-rest-like {
+  display: none;
+}
+
+.ytm-pl-row:hover .ytm-pl-check,
+.ytm-pl-row.is-selected .ytm-pl-check,
+.ytm-pl-row:focus-within .ytm-pl-check {
+  opacity: 1;
+}
+
+.ytm-pl-empty-inline {
+  padding: 44px 16px;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.65);
+}
+
+.ytm-pl-empty-inline svg {
+  width: 36px;
+  height: 36px;
+  opacity: 0.55;
+  margin-bottom: 10px;
+}
+
+.ytm-pl-suggest {
+  margin-top: 34px;
+}
+
+.ytm-pl-suggest h3 {
+  font-size: 20px;
+  font-weight: 700;
+  color: #ffffff;
+  margin: 0 0 12px 6px;
+}
+
+.ytm-pl-add-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.85);
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.ytm-pl-add-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.ytm-pl-refresh-sug {
+  margin-top: 16px;
+}
+
+.ytm-pl-multi-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 92px;
+  transform: translateX(-50%);
+  z-index: 800;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 18px;
+  border-radius: 12px;
+  background: #212121;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.72);
+  color: #ffffff;
+  max-width: calc(100vw - 24px);
+}
+
+.ytm-pl-multi-dismiss {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: transparent;
+  color: #ffffff;
+  display: inline-grid;
+  place-items: center;
+}
+
+.ytm-pl-multi-dismiss:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.ytm-pl-multi-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Edit Playlist Dialog matching YouTube Music */
+.ytm-pl-edit-tabs {
+  display: flex;
+  gap: 24px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+  margin-bottom: 18px;
+}
+
+.ytm-pl-edit-tab {
+  font-size: 14px;
+  font-weight: 600;
+  color: #ffffff;
+  padding-bottom: 10px;
+  border-bottom: 2px solid #ffffff;
+}
+
+.ytm-pl-edit-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 18px;
+}
+
+.ytm-pl-edit-field span {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.65);
+}
+
+.ytm-pl-edit-field input {
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 0;
+  padding: 6px 0;
+  color: #ffffff;
+  font-size: 15px;
+  outline: none;
+}
+
+.ytm-pl-edit-field input:focus {
+  border-bottom-color: #3ea6ff;
+}
+
+.ytm-pl-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.ytm-pl-cancel-btn {
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 9999px;
+  background: transparent;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.ytm-pl-cancel-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.ytm-pl-save-btn {
+  height: 36px;
+  padding: 0 18px;
+  border-radius: 9999px;
+  background: #ffffff;
+  color: #030303;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.ytm-pl-save-btn:hover {
+  opacity: 0.9;
+}
+
+@media (max-width: 950px) {
+  .ytm-pl-two-col {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 18px;
+    padding: 8px 4px 100px;
+  }
+
+  .ytm-pl-left {
+    position: static;
+    padding: 0 8px 8px;
+  }
+
+  .ytm-pl-left .ytm-pl-hero-art {
+    width: 196px;
+    height: 196px;
+  }
+
+  .ytm-pl-grip {
+    width: 30px;
+    min-width: 30px;
+    opacity: 0.7;
+  }
+
+  .ytm-pl-check {
+    opacity: 0.55;
+  }
+
+  .ytm-pl-hover-acts {
+    display: flex;
+  }
+
+  .ytm-pl-hover-acts button:nth-child(1),
+  .ytm-pl-hover-acts button:nth-child(2) {
+    display: none;
+  }
+
+  .ytm-pl-dur,
+  .ytm-pl-rest-like {
+    display: none;
+  }
+}
+
 /* Bare white Play/Pause icon & #212121 bar matching YT Music */
 footer {
   background: #212121;

@@ -2,6 +2,7 @@
 import {
   useState,
   useEffect,
+  useLayoutEffect,
   useRef,
   useMemo,
   type CSSProperties,
@@ -112,6 +113,7 @@ type ModalState =
       type: "renamePlaylist";
       oldName: string;
       newName: string;
+      description: string;
       error: string;
     }
   | {
@@ -208,7 +210,9 @@ function readState(isCloud: boolean): AppState {
             typeof prefs.repeat === "number" ? prefs.repeat : initial.repeat,
         }
       : {}),
-    queue: Array.isArray(saved?.queue) ? saved.queue : [],
+    queue: Array.isArray(saved?.queue)
+      ? Array.from(new Set(saved.queue))
+      : [],
     history: Array.isArray(saved?.history) ? saved.history : [],
     lists: saved?.lists && typeof saved.lists === "object" ? saved.lists : {},
     id: typeof saved?.id === "string" ? saved.id : "",
@@ -231,6 +235,7 @@ type PrefsState = {
   monthlyMixName?: string;
   yearlyMixes?: string[];
   dismissedAutoMixes?: string[];
+  playlistDescriptions?: Record<string, string>;
 };
 
 const emptyPrefs: PrefsState = {
@@ -245,6 +250,7 @@ const emptyPrefs: PrefsState = {
   monthlyMixName: "",
   yearlyMixes: [],
   dismissedAutoMixes: [],
+  playlistDescriptions: {},
 };
 
 const MONTH_NAMES = [
@@ -396,14 +402,21 @@ export default function App() {
     [dragY, setDragY] = useState(0),
     [trackAnim, setTrackAnim] = useState<"" | "next" | "prev">(""),
     [draggingId, setDraggingId] = useState(""),
-    [dragOffsetY, setDragOffsetY] = useState(0),
     [sessionSeed] = useState(() => Math.floor(Math.random() * 1e9)),
     dialGridRef = useRef<HTMLDivElement>(null),
     [dialSnapshot, setDialSnapshot] = useState(() => dialScores(emptyPrefs)),
     [prefs, setPrefs] = useState<PrefsState>(emptyPrefs),
     [menuTrack, setMenuTrack] = useState<Track | null>(null),
     [menuAnchor, setMenuAnchor] = useState<{ left: number; top: number } | null>(null),
-    [menuFromQueue, setMenuFromQueue] = useState(false);
+    [menuFromQueue, setMenuFromQueue] = useState(false),
+    [menuFromPlaylist, setMenuFromPlaylist] = useState(""),
+    [plSort, setPlSort] = useState<
+      "manual" | "newest" | "oldest" | "title" | "artist" | "album"
+    >("manual"),
+    [plSelected, setPlSelected] = useState<string[]>([]),
+    [plSuggestSeed, setPlSuggestSeed] = useState(0),
+    [plHeaderMenu, setPlHeaderMenu] = useState<{ left: number; top: number } | null>(null),
+    [draggingPlId, setDraggingPlId] = useState("");
 
   const audio = useRef<HTMLAudioElement>(null),
     input = useRef<HTMLInputElement>(null),
@@ -416,12 +429,25 @@ export default function App() {
       scrollTop: number;
     } | null>(null),
     suppressMiniClick = useRef(false),
+    suppressRowClick = useRef(false),
+    dragCleanupRef = useRef<(() => void) | null>(null),
     dragRow = useRef<{
       id: string;
+      kind: "queue" | "playlist";
+      plName?: string;
       startY: number;
       lastY: number;
+      offsetY: number;
+      grabOffsetCenter: number;
       active: boolean;
       moved: boolean;
+      awaitingCommit: boolean;
+      listRoot: HTMLElement | null;
+      scrollBox: Element | null;
+      rowEl: HTMLElement | null;
+      gripEl: HTMLElement | null;
+      swapTimer: ReturnType<typeof setTimeout> | null;
+      rafId: number | null;
     } | null>(null),
     resume = useRef(false),
     pendingSeek = useRef<number | null>(null),
@@ -689,7 +715,7 @@ export default function App() {
     return {
       ...st,
       id: st.id && !st.id.startsWith("local:") ? st.id : "",
-      queue: stripLocal(st.queue),
+      queue: Array.from(new Set(stripLocal(st.queue))),
       history: stripLocal(st.history).slice(0, 200),
       lists: cleanLists,
     };
@@ -737,6 +763,15 @@ export default function App() {
             ),
           ).slice(0, 50)
         : [],
+      playlistDescriptions:
+        p.playlistDescriptions && typeof p.playlistDescriptions === "object"
+          ? Object.fromEntries(
+              Object.entries(p.playlistDescriptions)
+                .filter(([k, v]) => !!k.trim() && typeof v === "string" && !!v.trim())
+                .slice(0, 60)
+                .map(([k, v]) => [k.trim().slice(0, 80), v.trim().slice(0, 300)]),
+            )
+          : {},
     };
   }
 
@@ -780,7 +815,9 @@ export default function App() {
     const nextState: AppState = {
       ...initial,
       ...rawApp,
-      queue: Array.isArray(rawApp.queue) ? rawApp.queue : [],
+      queue: Array.isArray(rawApp.queue)
+        ? Array.from(new Set(rawApp.queue))
+        : [],
       history: Array.isArray(rawApp.history) ? rawApp.history : [],
       lists:
         rawApp.lists && typeof rawApp.lists === "object" ? rawApp.lists : {},
@@ -819,6 +856,11 @@ export default function App() {
             (n): n is string => typeof n === "string" && !!n.trim(),
           )
         : [],
+      playlistDescriptions:
+        rawPrefs.playlistDescriptions &&
+        typeof rawPrefs.playlistDescriptions === "object"
+          ? (rawPrefs.playlistDescriptions as Record<string, string>)
+          : {},
     };
     if (nextState.volume > 0) lastVol.current = nextState.volume;
     skipNextCloudPush.current = true;
@@ -1134,7 +1176,7 @@ export default function App() {
     else if (rows && rows.length === 1) setQueueSource("Auto-play mix");
     if (rows) {
       setQueueChip("All");
-      patch({ queue: rows.map((r) => r.id) });
+      patch({ queue: Array.from(new Set(rows.map((r) => r.id))) });
     }
     if (x.id === s.id) {
       if (audio.current?.hasAttribute("src")) {
@@ -1663,7 +1705,7 @@ export default function App() {
       if (s.auto) {
         const pick = automixTracks[0] || recommend();
         if (pick) {
-          patch({ queue: [...s.queue, pick.id] });
+          patch({ queue: Array.from(new Set([...s.queue, pick.id])) });
           play(pick);
           return;
         }
@@ -2018,22 +2060,364 @@ export default function App() {
     return "";
   }
 
-  function renamePlaylist(oldName: string, newName: string) {
+  function savePlaylistMeta(oldName: string, newName: string, description: string) {
     if (isYearlyMixName(oldName, prefs.yearlyMixes))
       return "Yearly mixes are permanent and cannot be renamed.";
     const trimmed = newName.trim();
     if (!trimmed) return "Enter a playlist name.";
     if (!isValidPlaylistName(trimmed)) return "Invalid playlist name.";
-    if (trimmed === oldName) return "";
-    if (Object.prototype.hasOwnProperty.call(s.lists, trimmed))
+    if (trimmed !== oldName && Object.prototype.hasOwnProperty.call(s.lists, trimmed))
       return 'A playlist named "' + trimmed + '" already exists.';
-    const nextLists: Record<string, string[]> = {};
-    for (const [k, v] of Object.entries(s.lists)) {
-      nextLists[k === oldName ? trimmed : k] = v;
+    if (trimmed !== oldName) {
+      const nextLists: Record<string, string[]> = {};
+      for (const [k, v] of Object.entries(s.lists)) {
+        nextLists[k === oldName ? trimmed : k] = v;
+      }
+      patch({ lists: nextLists });
+      if (list === oldName) L(trimmed);
     }
-    patch({ lists: nextLists });
-    if (list === oldName) L(trimmed);
+    const nextDescs = { ...(prefsRef.current.playlistDescriptions || {}) };
+    if (trimmed !== oldName) delete nextDescs[oldName];
+    const cleanDesc = description.trim().slice(0, 300);
+    if (cleanDesc) nextDescs[trimmed] = cleanDesc;
+    else delete nextDescs[trimmed];
+    const nextPrefs = { ...prefsRef.current, playlistDescriptions: nextDescs };
+    remember(nextPrefs);
+    if (cloudRef.current && sessionVerifiedRef.current && cloudStateReady.current) {
+      void pushCloudState(false, undefined, undefined, nextPrefs);
+    }
     return "";
+  }
+
+  function renamePlaylist(oldName: string, newName: string) {
+    return savePlaylistMeta(
+      oldName,
+      newName,
+      prefsRef.current.playlistDescriptions?.[oldName] || "",
+    );
+  }
+
+  function removeFromPlaylist(name: string, trackIds: string[]) {
+    if (isYearlyMixName(name, prefs.yearlyMixes)) {
+      M(`"${name}" is a permanent yearly playlist.`);
+      return;
+    }
+    const drop = new Set(trackIds);
+    const next = (s.lists[name] || []).filter((id) => !drop.has(id));
+    patch({ lists: { ...s.lists, [name]: next } });
+    setPlSelected((cur) => cur.filter((id) => !drop.has(id)));
+    M(
+      trackIds.length === 1
+        ? "Removed from playlist"
+        : `Removed ${trackIds.length} tracks from playlist`,
+    );
+  }
+
+  function moveInPlaylist(name: string, trackId: string, toTop: boolean) {
+    if (isYearlyMixName(name, prefs.yearlyMixes)) return;
+    const cur = [...(s.lists[name] || [])];
+    const idx = cur.indexOf(trackId);
+    if (idx < 0) return;
+    cur.splice(idx, 1);
+    if (toTop) cur.unshift(trackId);
+    else cur.push(trackId);
+    patch({ lists: { ...s.lists, [name]: cur } });
+  }
+
+  function applyDragTransform(
+    drag: NonNullable<typeof dragRow.current>,
+  ) {
+    if (!drag.listRoot) return;
+    const attr = drag.kind === "playlist" ? "data-pl-id" : "data-queue-id";
+    const escaped = drag.id.replace(/["\\]/g, "\\$&");
+    const el = drag.listRoot.querySelector<HTMLElement>(
+      `[${attr}="${escaped}"]`,
+    );
+    if (!el) return;
+    if (drag.rowEl && drag.rowEl !== el) {
+      drag.rowEl.style.transform = "";
+    }
+    const r = el.getBoundingClientRect();
+    const layoutCenter = r.top + r.height / 2 - drag.offsetY;
+    const nextOffset = drag.lastY - drag.grabOffsetCenter - layoutCenter;
+    drag.offsetY = nextOffset;
+    const scale = drag.kind === "playlist" ? 1.015 : 1.025;
+    el.style.transform = `translate3d(0, ${nextOffset}px, 0) scale(${scale})`;
+    drag.rowEl = el;
+  }
+
+  function checkDragSwap(drag: NonNullable<typeof dragRow.current>) {
+    if (!drag.active || drag.awaitingCommit || !drag.listRoot) return;
+    const attr = drag.kind === "playlist" ? "data-pl-id" : "data-queue-id";
+    const items = Array.from(
+      drag.listRoot.querySelectorAll<HTMLElement>(`[${attr}]`),
+    );
+    const currentIds =
+      drag.kind === "playlist" && drag.plName
+        ? Array.from(new Set(sRef.current.lists[drag.plName] || []))
+        : Array.from(new Set(sRef.current.queue));
+    const fromIdx = currentIds.indexOf(drag.id);
+    if (fromIdx < 0) return;
+
+    let targetIdx = -1;
+    for (const node of items) {
+      const targetId = node.getAttribute(attr);
+      if (!targetId || targetId === drag.id) continue;
+      const toIdx = currentIds.indexOf(targetId);
+      if (toIdx < 0) continue;
+      const r = node.getBoundingClientRect();
+      const mid = r.top + r.height / 2;
+      if (toIdx > fromIdx && drag.lastY > mid) {
+        if (toIdx > targetIdx) targetIdx = toIdx;
+      } else if (toIdx < fromIdx && drag.lastY < mid) {
+        if (targetIdx === -1 || toIdx < targetIdx) targetIdx = toIdx;
+      }
+    }
+    if (targetIdx < 0 || targetIdx === fromIdx) return;
+
+    currentIds.splice(fromIdx, 1);
+    currentIds.splice(targetIdx, 0, drag.id);
+    drag.awaitingCommit = true;
+    drag.moved = true;
+    if (drag.swapTimer) clearTimeout(drag.swapTimer);
+    drag.swapTimer = setTimeout(() => {
+      if (dragRow.current === drag) drag.awaitingCommit = false;
+    }, 120);
+    if (drag.kind === "playlist" && drag.plName) {
+      patch({
+        lists: { ...sRef.current.lists, [drag.plName]: currentIds },
+      });
+    } else {
+      patch({ queue: currentIds });
+    }
+  }
+
+  function beginRowDrag(opts: {
+    kind: "queue" | "playlist";
+    id: string;
+    plName?: string;
+    pointerId: number;
+    clientY: number;
+    pointerType: string;
+    listRoot: HTMLElement | null;
+    scrollBox: Element | null;
+    gripEl: HTMLElement | null;
+    immediate: boolean;
+  }) {
+    const {
+      kind,
+      id,
+      plName,
+      clientY,
+      listRoot,
+      scrollBox,
+      gripEl,
+      immediate,
+    } = opts;
+    if (!listRoot) return;
+    if (kind === "playlist" && (!plName || isYearlyMixName(plName, prefsRef.current.yearlyMixes))) {
+      return;
+    }
+    dragCleanupRef.current?.();
+    stopHold();
+
+    const attr = kind === "playlist" ? "data-pl-id" : "data-queue-id";
+    const escaped = id.replace(/["\\]/g, "\\$&");
+    const rowEl = listRoot.querySelector<HTMLElement>(`[${attr}="${escaped}"]`);
+    if (!rowEl) return;
+
+    const drag: NonNullable<typeof dragRow.current> = {
+      id,
+      kind,
+      plName,
+      startY: clientY,
+      lastY: clientY,
+      offsetY: 0,
+      grabOffsetCenter: 0,
+      active: false,
+      moved: false,
+      awaitingCommit: false,
+      listRoot,
+      scrollBox,
+      rowEl,
+      gripEl,
+      swapTimer: null,
+      rafId: null,
+    };
+    dragRow.current = drag;
+    const prevUserSelect = document.body.style.userSelect;
+    const prevTouchAction = document.body.style.touchAction;
+
+    const tickScroll = () => {
+      if (dragRow.current !== drag || !drag.active) return;
+      const box = drag.scrollBox || document.scrollingElement;
+      if (box) {
+        const isDoc = box === document.scrollingElement;
+        const rect = isDoc
+          ? { top: 0, bottom: window.innerHeight }
+          : box.getBoundingClientRect();
+        const edge = isDoc ? 92 : 68;
+        let delta = 0;
+        if (drag.lastY < rect.top + edge) {
+          delta = -Math.max(5, Math.round((rect.top + edge - drag.lastY) * 0.25));
+        } else if (drag.lastY > rect.bottom - edge) {
+          delta = Math.max(5, Math.round((drag.lastY - (rect.bottom - edge)) * 0.25));
+        }
+        if (delta !== 0) {
+          box.scrollBy(0, delta);
+          applyDragTransform(drag);
+          checkDragSwap(drag);
+        }
+      }
+      drag.rafId = requestAnimationFrame(tickScroll);
+    };
+
+    const activate = () => {
+      if (dragRow.current !== drag || drag.active) return;
+      const liveEl = drag.listRoot?.querySelector<HTMLElement>(
+        `[${attr}="${escaped}"]`,
+      );
+      if (!liveEl) {
+        cleanup();
+        return;
+      }
+      const r = liveEl.getBoundingClientRect();
+      drag.rowEl = liveEl;
+      drag.grabOffsetCenter = drag.lastY - (r.top + r.height / 2);
+      drag.offsetY = 0;
+      drag.active = true;
+      document.body.style.userSelect = "none";
+      if (opts.pointerType !== "mouse") {
+        document.body.style.touchAction = "none";
+      }
+      if (drag.gripEl) drag.gripEl.dataset.active = "yes";
+      if (kind === "playlist") setDraggingPlId(id);
+      else setDraggingId(id);
+      try {
+        navigator.vibrate?.(12);
+      } catch {
+        // Optional haptic feedback.
+      }
+      applyDragTransform(drag);
+      drag.rafId = requestAnimationFrame(tickScroll);
+    };
+
+    const onMove = (e: PointerEvent) => {
+      if (dragRow.current !== drag) return;
+      drag.lastY = e.clientY;
+      if (!drag.active) {
+        if (Math.abs(e.clientY - drag.startY) > 8) {
+          cleanup();
+        }
+        return;
+      }
+      e.preventDefault();
+      applyDragTransform(drag);
+      checkDragSwap(drag);
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (dragRow.current === drag && drag.active && e.cancelable) {
+        e.preventDefault();
+      }
+    };
+
+    const cleanup = () => {
+      stopHold();
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("touchmove", onTouchMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      window.removeEventListener("blur", onEnd);
+      if (drag.swapTimer) {
+        clearTimeout(drag.swapTimer);
+        drag.swapTimer = null;
+      }
+      if (drag.rafId !== null) {
+        cancelAnimationFrame(drag.rafId);
+        drag.rafId = null;
+      }
+      if (drag.rowEl) drag.rowEl.style.transform = "";
+      if (drag.gripEl) delete drag.gripEl.dataset.active;
+      document.body.style.userSelect = prevUserSelect;
+      document.body.style.touchAction = prevTouchAction;
+      if (dragRow.current === drag) {
+        if (drag.active || drag.moved) {
+          suppressRowClick.current = true;
+          setTimeout(() => {
+            suppressRowClick.current = false;
+          }, 180);
+        }
+        dragRow.current = null;
+        setDraggingPlId("");
+        setDraggingId("");
+      }
+      if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
+    };
+
+    const onEnd = () => cleanup();
+
+    dragCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove, { passive: false });
+    window.addEventListener("touchmove", onTouchMove, { passive: false });
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+    window.addEventListener("blur", onEnd);
+
+    if (immediate) {
+      activate();
+    } else {
+      hold.current = setTimeout(activate, 220);
+    }
+  }
+
+  useLayoutEffect(() => {
+    const drag = dragRow.current;
+    if (!drag || !drag.active) return;
+    drag.awaitingCommit = false;
+    if (drag.swapTimer) {
+      clearTimeout(drag.swapTimer);
+      drag.swapTimer = null;
+    }
+    applyDragTransform(drag);
+  }, [s.lists, s.queue]);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
+  function playlistGrip(plName: string, id: string) {
+    return (
+      <button
+        type="button"
+        className="queue-grip ytm-pl-grip"
+        title="Drag to reorder"
+        aria-label="Drag track to reorder"
+        onPointerDown={(e) => {
+          if (e.pointerType === "mouse" && e.button !== 0) return;
+          e.stopPropagation();
+          e.preventDefault();
+          const el = e.currentTarget;
+          beginRowDrag({
+            kind: "playlist",
+            id,
+            plName,
+            pointerId: e.pointerId,
+            clientY: e.clientY,
+            pointerType: e.pointerType,
+            listRoot: el.closest(".ytm-pl-tracklist"),
+            scrollBox: document.scrollingElement,
+            gripEl: el,
+            immediate: true,
+          });
+        }}
+        onContextMenu={(e) => e.preventDefault()}
+      >
+        ⠿
+      </button>
+    );
   }
 
   function deletePlaylist(name: string) {
@@ -2957,125 +3341,31 @@ export default function App() {
       .sort((a, b) => b.score - a.score)[0]?.x;
   }
   function grip(id: string) {
-    const endDrag = (el: HTMLButtonElement) => {
-      stopHold();
-      dragRow.current = null;
-      setDraggingId("");
-      setDragOffsetY(0);
-      delete el.dataset.active;
-    };
     return (
       <button
         type="button"
         className="queue-grip"
-        title="Hold and drag to reorder"
+        title="Drag to reorder"
         aria-label="Drag track to reorder"
         onPointerDown={(e) => {
+          if (e.pointerType === "mouse" && e.button !== 0) return;
           e.stopPropagation();
-          const el = e.currentTarget;
-          try {
-            el.setPointerCapture(e.pointerId);
-          } catch {
-            // Pointer capture optional on synthetic events.
-          }
-          el.dataset.active = "";
-          const startY = e.clientY;
-          dragRow.current = {
-            id,
-            startY,
-            lastY: startY,
-            active: false,
-            moved: false,
-          };
-          stopHold();
-          hold.current = setTimeout(() => {
-            if (!dragRow.current || dragRow.current.id !== id) return;
-            dragRow.current.active = true;
-            dragRow.current.startY = dragRow.current.lastY;
-            el.dataset.active = "yes";
-            setDraggingId(id);
-            setDragOffsetY(0);
-            try {
-              navigator.vibrate?.(12);
-            } catch {
-              // Haptic feedback optional.
-            }
-          }, 180);
-        }}
-        onPointerMove={(e) => {
-          const drag = dragRow.current;
-          if (!drag || drag.id !== id) return;
-          drag.lastY = e.clientY;
-          if (!drag.active) {
-            if (Math.abs(e.clientY - drag.startY) > 10) {
-              stopHold();
-              dragRow.current = null;
-              delete e.currentTarget.dataset.active;
-            }
-            return;
-          }
           e.preventDefault();
-          e.stopPropagation();
-          const box =
-            e.currentTarget.closest(".ytm-full-queue-list") ||
-            document.scrollingElement;
-          if (box) {
-            const rect =
-              box === document.scrollingElement
-                ? { top: 0, bottom: innerHeight }
-                : box.getBoundingClientRect();
-            if (e.clientY < rect.top + 64) box.scrollBy(0, -18);
-            if (e.clientY > rect.bottom - 64) box.scrollBy(0, 18);
-          }
-          setDragOffsetY(e.clientY - drag.startY);
-
-          const listRoot =
-            e.currentTarget.closest("#contents") ||
-            e.currentTarget.closest(".ytm-track-list");
-          if (!listRoot) return;
-          const items = Array.from(
-            listRoot.querySelectorAll<HTMLElement>("[data-queue-id]"),
-          );
-          const myEl = items.find((node) => node.dataset.queueId === id);
-          if (!myEl) return;
-          const myRect = myEl.getBoundingClientRect();
-          const currentQueue = [...sRef.current.queue];
-          const fromIdx = currentQueue.indexOf(id);
-          if (fromIdx < 0) return;
-
-          for (const node of items) {
-            const targetId = node.dataset.queueId;
-            if (!targetId || targetId === id) continue;
-            const r = node.getBoundingClientRect();
-            const mid = r.top + r.height / 2;
-            const toIdx = currentQueue.indexOf(targetId);
-            if (toIdx < 0) continue;
-            if (
-              (toIdx > fromIdx && e.clientY > mid) ||
-              (toIdx < fromIdx && e.clientY < mid)
-            ) {
-              currentQueue.splice(fromIdx, 1);
-              currentQueue.splice(toIdx, 0, id);
-              const shift = r.top - myRect.top;
-              drag.startY += shift;
-              setDragOffsetY(e.clientY - drag.startY);
-              patch({ queue: currentQueue });
-              break;
-            }
-          }
+          const el = e.currentTarget;
+          beginRowDrag({
+            kind: "queue",
+            id,
+            pointerId: e.pointerId,
+            clientY: e.clientY,
+            pointerType: e.pointerType,
+            listRoot:
+              el.closest("#contents") || el.closest(".ytm-track-list"),
+            scrollBox:
+              el.closest(".ytm-full-queue-list") || document.scrollingElement,
+            gripEl: el,
+            immediate: true,
+          });
         }}
-        onPointerUp={(e) => {
-          e.stopPropagation();
-          try {
-            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-              e.currentTarget.releasePointerCapture(e.pointerId);
-            }
-          } catch {
-            // Safe ignore.
-          }
-          endDrag(e.currentTarget);
-        }}
-        onPointerCancel={(e) => endDrag(e.currentTarget)}
         onContextMenu={(e) => e.preventDefault()}
       >
         ⠿
@@ -3086,9 +3376,11 @@ export default function App() {
     x: Track,
     anchorEl?: HTMLElement | null,
     fromQueue = false,
+    fromPlaylist = "",
   ) {
     stopHold();
     setMenuFromQueue(fromQueue);
+    setMenuFromPlaylist(fromPlaylist);
     if (anchorEl && typeof window !== "undefined" && window.innerWidth > 680) {
       const rect = anchorEl.getBoundingClientRect();
       const menuW = 240;
@@ -3114,6 +3406,7 @@ export default function App() {
     setMenuTrack(null);
     setMenuAnchor(null);
     setMenuFromQueue(false);
+    setMenuFromPlaylist("");
   }
   function removeFromQueue(x: Track) {
     const idx = s.queue.indexOf(x.id);
@@ -3275,7 +3568,7 @@ export default function App() {
     );
   }
 
-  const upNextRows = resolve(s.queue);
+  const upNextRows = resolve(Array.from(new Set(s.queue)));
   const activePlaylistTotalSec =
     page === 3 && list
       ? rows.reduce((sum, item) => sum + (item.duration || 0), 0)
@@ -3338,6 +3631,24 @@ export default function App() {
                 error: "",
               }),
             )}
+            {menuFromPlaylist &&
+              !isYearlyMixName(menuFromPlaylist, prefs.yearlyMixes) && (
+                <>
+                  {action(<MinusCircle />, "Remove from playlist", () =>
+                    removeFromPlaylist(menuFromPlaylist, [menuTrack.id]),
+                  )}
+                  {plSort === "manual" && (
+                    <>
+                      {action(<ArrowUp />, "Move to top", () =>
+                        moveInPlaylist(menuFromPlaylist, menuTrack.id, true),
+                      )}
+                      {action(<ArrowDown />, "Move to bottom", () =>
+                        moveInPlaylist(menuFromPlaylist, menuTrack.id, false),
+                      )}
+                    </>
+                  )}
+                </>
+              )}
             {s.queue.includes(menuTrack.id) &&
               action(<MinusCircle />, "Remove from queue", () =>
                 removeFromQueue(menuTrack),
@@ -3695,7 +4006,7 @@ export default function App() {
           (page === 3 && list ? "ytm-pl-view" : "")
         }
       >
-        {page !== 0 && (
+        {page !== 0 && !(page === 3 && list) && (
           <div className="ytm-page-header">
             <h1>{pages[page]}</h1>
             {page === 2 && cloud && (
@@ -4135,27 +4446,18 @@ export default function App() {
 
         {page === 3 && (
           <>
-            <div className="playlist-bar">
-              {list && (
+            {!list && (
+              <div className="playlist-bar">
                 <button
                   className="pill"
-                  onClick={() => {
-                    D(40);
-                    L("");
-                  }}
+                  onClick={() =>
+                    setModal({ type: "createPlaylist", name: "", error: "" })
+                  }
                 >
-                  <ChevronLeft /> All playlists
+                  <Plus /> New playlist
                 </button>
-              )}
-              <button
-                className="pill"
-                onClick={() =>
-                  setModal({ type: "createPlaylist", name: "", error: "" })
-                }
-              >
-                <Plus /> New playlist
-              </button>
-            </div>
+              </div>
+            )}
 
             {!list && playlistNames.length > 0 && (
               <div className="ytm-pl-cards">
@@ -4223,112 +4525,598 @@ export default function App() {
               </div>
             )}
 
-            {list && (
-              <div className="ytm-pl-detail-head">
-                <button
-                  className="ytm-back-all-link"
-                  aria-label="All playlists"
-                  onClick={() => L("")}
-                >
-                  <ArrowLeft /> All playlists
-                </button>
-                <div className="ytm-pl-hero-art">
-                  {rows.length >= 4 ? (
-                    <div className="ytm-collage">
-                      {rows.slice(0, 4).map((tr) => (
+            {list && (() => {
+              const isYearly = isYearlyMixName(list, prefs.yearlyMixes);
+              const isMonthly = prefs.monthlyMixName === list;
+              const plDesc = prefs.playlistDescriptions?.[list] || "";
+              const baseIds = new Set(rows.map((x) => x.id));
+              const plArtists = new Set(
+                rows.map((x) => (x.artist || "").trim().toLowerCase()).filter(Boolean),
+              );
+              const plGenres = new Set(
+                rows.map((x) => (x.genre || "").trim().toLowerCase()).filter(Boolean),
+              );
+              const sortedPlRows = (() => {
+                const copy = [...rows];
+                if (plSort === "oldest") return copy.reverse();
+                if (plSort === "newest") return copy;
+                if (plSort === "title")
+                  return copy.sort((a, b) =>
+                    (a.title || "").localeCompare(b.title || "", undefined, {
+                      sensitivity: "base",
+                    }),
+                  );
+                if (plSort === "artist")
+                  return copy.sort((a, b) =>
+                    (a.artist || "").localeCompare(b.artist || "", undefined, {
+                      sensitivity: "base",
+                    }),
+                  );
+                if (plSort === "album")
+                  return copy.sort((a, b) =>
+                    (a.album || "").localeCompare(b.album || "", undefined, {
+                      sensitivity: "base",
+                    }),
+                  );
+                return copy;
+              })();
+              const plSuggestions = tracks
+                .filter((x) => !baseIds.has(x.id) && allowed(x))
+                .map((x, idx) => {
+                  const a = (x.artist || "").trim().toLowerCase();
+                  const g = (x.genre || "").trim().toLowerCase();
+                  let hash = 2166136261;
+                  const key = `${plSuggestSeed}:${list}:${x.id}:${idx}`;
+                  for (let c = 0; c < key.length; c++) {
+                    hash ^= key.charCodeAt(c);
+                    hash = Math.imul(hash, 16777619);
+                  }
+                  const jitter = ((hash >>> 0) % 1000) / 1000;
+                  return {
+                    x,
+                    score:
+                      (plArtists.has(a) ? 3 : 0) +
+                      (g && plGenres.has(g) ? 2 : 0) +
+                      jitter * 2.5,
+                  };
+                })
+                .sort((a, b) => b.score - a.score)
+                .slice(0, 7)
+                .map((e) => e.x);
+
+              return (
+                <div className="ytm-pl-two-col">
+                  <div className="ytm-pl-ambient" aria-hidden="true" />
+                  <div className="ytm-pl-left">
+                    <button
+                      type="button"
+                      className="ytm-back-all-link ytm-pl-back-top"
+                      aria-label="All playlists"
+                      onClick={() => {
+                        setPlSelected([]);
+                        setPlSort("manual");
+                        L("");
+                      }}
+                    >
+                      <ArrowLeft /> All playlists
+                    </button>
+                    <div className="ytm-pl-hero-art">
+                      {rows.length >= 4 ? (
+                        <div className="ytm-collage">
+                          {rows.slice(0, 4).map((tr) => (
+                            <img
+                              key={tr.id}
+                              src={cover(tr)}
+                              referrerPolicy="no-referrer"
+                              onError={(e) => {
+                                e.currentTarget.src = "/dusk.jpg";
+                                markBadArt(tr.art);
+                              }}
+                              alt=""
+                            />
+                          ))}
+                        </div>
+                      ) : (
                         <img
-                          key={tr.id}
-                          src={cover(tr)}
+                          src={cover(rows[0])}
                           referrerPolicy="no-referrer"
                           onError={(e) => {
                             e.currentTarget.src = "/dusk.jpg";
-                            markBadArt(tr.art);
+                            markBadArt(rows[0]?.art);
                           }}
                           alt=""
                         />
-                      ))}
+                      )}
                     </div>
-                  ) : (
-                    <img
-                      src={cover(rows[0])}
-                      referrerPolicy="no-referrer"
-                      onError={(e) => {
-                        e.currentTarget.src = "/dusk.jpg";
-                        markBadArt(rows[0]?.art);
-                      }}
-                      alt=""
-                    />
-                  )}
-                </div>
-                <div className="ytm-pl-hero-meta">
-                  <h2>{list}</h2>
-                  <p className="ytm-pl-sub">
-                    Playlist · {rows.length}{" "}
-                    {rows.length === 1 ? "track" : "tracks"}
-                    {activePlaylistTotalSec > 0
-                      ? " · " + clock(activePlaylistTotalSec)
-                      : ""}
-                  </p>
-                  <div className="playlist-toolbar ytm-pl-actions-row">
-                    {rows.length > 0 && (
-                      <>
-                        <button
-                          className="ytm-circle-act"
-                          title="Shuffle"
-                          aria-label="Shuffle"
-                          onClick={() => {
-                            patch({ shuffle: true });
-                            const idx = Math.floor(Math.random() * rows.length);
-                            play(rows[idx], rows, "Playlist • " + list);
+                    <h2 className="ytm-pl-title">{list}</h2>
+                    {cloud && (
+                      <div className="ytm-pl-owner">
+                        <img
+                          src="/api?avatar"
+                          alt=""
+                          onError={(e) => {
+                            e.currentTarget.style.display = "none";
                           }}
-                        >
-                          <Shuffle />
-                        </button>
-                        <button
-                          className="ytm-pl-play-circle"
-                          title="Play playlist"
-                          aria-label="Play"
-                          onClick={() =>
-                            play(rows[0], rows, "Playlist • " + list)
-                          }
-                        >
-                          <Play fill="currentColor" />
-                        </button>
-                      </>
+                        />
+                        <span>Ashish kamal</span>
+                      </div>
                     )}
-                    {!isYearlyMixName(list, prefs.yearlyMixes) && (
-                      <>
+                    <p className="ytm-pl-sub">
+                      {isYearly
+                        ? "Yearly Mix • Permanent"
+                        : isMonthly
+                          ? "Monthly Mix • Auto"
+                          : "Playlist • Private"}
+                    </p>
+                    <p className="ytm-pl-sub">
+                      {rows.length} {rows.length === 1 ? "track" : "tracks"}
+                      {activePlaylistTotalSec > 0
+                        ? " • " + clock(activePlaylistTotalSec)
+                        : ""}
+                    </p>
+                    {plDesc && <p className="ytm-pl-desc">{plDesc}</p>}
+
+                    {/* Exact YT Music 5-button action bar */}
+                    <div className="ytm-pl-actions-row">
+                      {!isYearly && (
                         <button
+                          type="button"
                           className="ytm-circle-act"
-                          title="Rename"
-                          aria-label="Rename"
+                          title="Edit playlist"
+                          aria-label="Edit playlist"
                           onClick={() =>
                             setModal({
                               type: "renamePlaylist",
                               oldName: list,
                               newName: list,
+                              description: plDesc,
                               error: "",
                             })
                           }
                         >
                           <Pencil />
                         </button>
-                        <button
-                          className="ytm-circle-act danger"
-                          title="Delete"
-                          aria-label="Delete"
-                          onClick={() =>
-                            setModal({ type: "deletePlaylist", name: list })
+                      )}
+                      {rows.length > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            className="ytm-circle-act"
+                            title="Shuffle"
+                            aria-label="Shuffle"
+                            onClick={() => {
+                              patch({ shuffle: true });
+                              const idx = Math.floor(Math.random() * rows.length);
+                              play(rows[idx], rows, "Playlist • " + list);
+                            }}
+                          >
+                            <Shuffle />
+                          </button>
+                          <button
+                            type="button"
+                            className="ytm-pl-play-circle"
+                            title={"Play " + list}
+                            aria-label={"Play " + list}
+                            onClick={() =>
+                              play(rows[0], rows, "Playlist • " + list)
+                            }
+                          >
+                            <Play fill="currentColor" />
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        className="ytm-circle-act"
+                        title="Share"
+                        aria-label="Share"
+                        onClick={async () => {
+                          try {
+                            const url = location.href;
+                            if (navigator.share)
+                              await navigator.share({ title: list, url });
+                            else {
+                              await navigator.clipboard.writeText(url);
+                              M("Playlist link copied");
+                            }
+                          } catch {
+                            M("Sharing cancelled or unavailable");
+                          }
+                        }}
+                      >
+                        <Share2 />
+                      </button>
+                      <button
+                        type="button"
+                        className="ytm-circle-act"
+                        title="Action menu"
+                        aria-label="Action menu"
+                        onClick={(e) => {
+                          const r = e.currentTarget.getBoundingClientRect();
+                          setPlHeaderMenu({
+                            left: Math.max(12, Math.min(r.left, innerWidth - 252)),
+                            top: Math.min(r.bottom + 8, innerHeight - 280),
+                          });
+                        }}
+                      >
+                        <MoreVertical />
+                      </button>
+                    </div>
+                  </div>
+
+                  <section className="ytm-pl-right">
+                    <div className="ytm-pl-sort-bar">
+                      <label className="ytm-pl-sort-label">
+                        <span>Sort</span>
+                        <select
+                          aria-label="Ordering"
+                          value={plSort}
+                          onChange={(e) =>
+                            setPlSort(
+                              e.target.value as
+                                | "manual"
+                                | "newest"
+                                | "oldest"
+                                | "title"
+                                | "artist"
+                                | "album",
+                            )
                           }
                         >
-                          <Trash2 />
-                        </button>
-                      </>
+                          <option value="manual">Manual ordering</option>
+                          <option value="newest">Newest first</option>
+                          <option value="oldest">Oldest first</option>
+                          <option value="title">Title</option>
+                          <option value="artist">Artist</option>
+                          <option value="album">Album</option>
+                        </select>
+                      </label>
+                    </div>
+
+                    {sortedPlRows.length === 0 ? (
+                      <div className="ytm-pl-empty-inline">
+                        <Music2 />
+                        <h3>This playlist is empty</h3>
+                        <p>Add songs from Suggestions below or from any track menu.</p>
+                      </div>
+                    ) : (
+                      <div className="ytm-pl-tracklist">
+                        {sortedPlRows.map((x) => {
+                          const liked = prefs.likes.includes(x.id);
+                          const disliked = prefs.dislikes.includes(x.id);
+                          const checked = plSelected.includes(x.id);
+                          const isDragging = draggingPlId === x.id;
+                          return (
+                            <div
+                              key={x.id}
+                              data-pl-id={x.id}
+                              className={
+                                "ytm-pl-row " +
+                                (s.id === x.id ? "row-active " : "") +
+                                (checked ? "is-selected " : "") +
+                                (isDragging ? "is-dragging" : "")
+                              }
+                              onPointerDown={(e) => {
+                                if (plSort !== "manual" || isYearly) return;
+                                if (e.pointerType === "mouse" && e.button !== 0) return;
+                                const tgt = e.target as HTMLElement;
+                                if (tgt.closest("button.ytm-pl-grip, .ytm-pl-row-right, input")) return;
+                                beginRowDrag({
+                                  kind: "playlist",
+                                  id: x.id,
+                                  plName: list,
+                                  pointerId: e.pointerId,
+                                  clientY: e.clientY,
+                                  pointerType: e.pointerType,
+                                  listRoot: e.currentTarget.closest(".ytm-pl-tracklist"),
+                                  scrollBox: document.scrollingElement,
+                                  gripEl: e.currentTarget.querySelector<HTMLElement>(".ytm-pl-grip"),
+                                  immediate: false,
+                                });
+                              }}
+                              onContextMenu={(e) => {
+                                if (plSort === "manual" && !isYearly && dragRow.current) {
+                                  e.preventDefault();
+                                }
+                              }}
+                            >
+                              {plSort === "manual" &&
+                                !isYearly &&
+                                playlistGrip(list, x.id)}
+                              <button
+                                type="button"
+                                className="ytm-pl-row-main"
+                                onClick={() => {
+                                  if (suppressRowClick.current) return;
+                                  play(x, sortedPlRows, "Playlist • " + list);
+                                }}
+                              >
+                                <span className="thumb-wrap ytm-pl-thumb">
+                                  <img
+                                    src={cover(x)}
+                                    loading="lazy"
+                                    decoding="async"
+                                    referrerPolicy="no-referrer"
+                                    onError={(e) => {
+                                      e.currentTarget.src = "/dusk.jpg";
+                                      markBadArt(x.art);
+                                    }}
+                                    alt=""
+                                  />
+                                  <span className="thumb-play" aria-hidden="true">
+                                    <Play fill="currentColor" />
+                                  </span>
+                                </span>
+                                <span className="ytm-pl-row-text">
+                                  <strong>{x.title || "Untitled track"}</strong>
+                                  <small>
+                                    {x.artist || "Unknown artist"}
+                                    {x.album ? " • " + x.album : ""}
+                                  </small>
+                                </span>
+                              </button>
+
+                              <div className="ytm-pl-row-right">
+                                {liked && (
+                                  <span className="ytm-pl-rest-like" aria-hidden="true">
+                                    <ThumbsUp fill="currentColor" />
+                                  </span>
+                                )}
+                                <small className="ytm-pl-dur">{clock(x.duration)}</small>
+                                <div className="ytm-pl-hover-acts">
+                                  <button
+                                    type="button"
+                                    className={liked ? "active" : undefined}
+                                    title={liked ? "Undo like" : "Like"}
+                                    aria-label={liked ? "Undo like" : "Like"}
+                                    onClick={() => rate(x.id, "likes")}
+                                  >
+                                    <ThumbsUp fill={liked ? "currentColor" : "none"} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={disliked ? "active" : undefined}
+                                    title={disliked ? "Undo dislike" : "Dislike"}
+                                    aria-label={disliked ? "Undo dislike" : "Dislike"}
+                                    onClick={() => rate(x.id, "dislikes")}
+                                  >
+                                    <ThumbsDown fill={disliked ? "currentColor" : "none"} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Action menu"
+                                    aria-label={"Action menu for " + x.title}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openActions(x, e.currentTarget, false, list);
+                                    }}
+                                  >
+                                    <MoreVertical />
+                                  </button>
+                                </div>
+                                {!isYearly && (
+                                  <input
+                                    type="checkbox"
+                                    className="ytm-pl-check"
+                                    aria-label={"Select " + (x.title || "track")}
+                                    checked={checked}
+                                    onChange={() =>
+                                      setPlSelected((cur) =>
+                                        cur.includes(x.id)
+                                          ? cur.filter((id) => id !== x.id)
+                                          : [...cur, x.id],
+                                      )
+                                    }
+                                  />
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
                     )}
-                  </div>
+
+                    {/* YT Music Suggestions section */}
+                    {!isYearly && plSuggestions.length > 0 && (
+                      <div className="ytm-pl-suggest">
+                        <h3>Suggestions</h3>
+                        <div className="ytm-pl-tracklist">
+                          {plSuggestions.map((sx) => (
+                            <div className="ytm-pl-row ytm-pl-suggest-row" key={"sug:" + sx.id}>
+                              <button
+                                type="button"
+                                className="ytm-pl-row-main"
+                                onClick={() => play(sx, [sx], "Suggestions")}
+                              >
+                                <span className="thumb-wrap ytm-pl-thumb">
+                                  <img
+                                    src={cover(sx)}
+                                    loading="lazy"
+                                    decoding="async"
+                                    referrerPolicy="no-referrer"
+                                    onError={(e) => {
+                                      e.currentTarget.src = "/dusk.jpg";
+                                      markBadArt(sx.art);
+                                    }}
+                                    alt=""
+                                  />
+                                  <span className="thumb-play" aria-hidden="true">
+                                    <Play fill="currentColor" />
+                                  </span>
+                                </span>
+                                <span className="ytm-pl-row-text">
+                                  <strong>{sx.title || "Untitled track"}</strong>
+                                  <small>
+                                    {sx.artist || "Unknown artist"}
+                                    {sx.album ? " • " + sx.album : ""}
+                                  </small>
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                className="ytm-pl-add-btn"
+                                title={"Add " + sx.title + " to " + list}
+                                aria-label={"Add " + sx.title + " to " + list}
+                                onClick={() => {
+                                  addTrackToPlaylist(list, sx.id);
+                                  M('Added "' + (sx.title || "track") + '" to ' + list);
+                                }}
+                              >
+                                <ListPlus />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          className="pill ytm-outline-pill ytm-pl-refresh-sug"
+                          onClick={() => setPlSuggestSeed((v) => v + 1)}
+                        >
+                          Refresh
+                        </button>
+                      </div>
+                    )}
+                  </section>
+
+                  {/* Header Action menu (⋮) popover */}
+                  {plHeaderMenu && (
+                    <div
+                      className="dial-overlay is-popover"
+                      onClick={() => setPlHeaderMenu(null)}
+                    >
+                      <section
+                        className="dial-actions is-popover"
+                        style={{
+                          left: plHeaderMenu.left + "px",
+                          top: plHeaderMenu.top + "px",
+                        }}
+                        role="menu"
+                        aria-label="Playlist actions"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {rows.length > 0 && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPlHeaderMenu(null);
+                                play(rows[0], rows, "Playlist • " + list);
+                              }}
+                            >
+                              <Radio />
+                              <span>Start mix</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPlHeaderMenu(null);
+                                const ids = Array.from(new Set(rows.map((x) => x.id)));
+                                const base = Array.from(
+                                  new Set(s.queue.filter((id) => !ids.includes(id))),
+                                );
+                                const idx = s.id ? base.indexOf(s.id) : -1;
+                                const at = idx >= 0 ? idx + 1 : 0;
+                                patch({
+                                  queue: [...base.slice(0, at), ...ids, ...base.slice(at)],
+                                });
+                                M(`Playing "${list}" next`);
+                              }}
+                            >
+                              <ListStart />
+                              <span>Play next</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPlHeaderMenu(null);
+                                const ids = rows.map((x) => x.id);
+                                patch({
+                                  queue: [
+                                    ...s.queue.filter((id) => !ids.includes(id)),
+                                    ...ids,
+                                  ],
+                                });
+                                M(`Added "${list}" to queue`);
+                              }}
+                            >
+                              <ListEnd />
+                              <span>Add to queue</span>
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setPlHeaderMenu(null);
+                            try {
+                              await navigator.clipboard.writeText(location.href);
+                              M("Playlist link copied");
+                            } catch {
+                              M("Could not copy link");
+                            }
+                          }}
+                        >
+                          <Share2 />
+                          <span>Share</span>
+                        </button>
+                        {!isYearly && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPlHeaderMenu(null);
+                              setModal({ type: "deletePlaylist", name: list });
+                            }}
+                          >
+                            <Trash2 />
+                            <span>Delete playlist</span>
+                          </button>
+                        )}
+                      </section>
+                    </div>
+                  )}
+
+                  {/* Floating Multi-Select Bar */}
+                  {plSelected.length > 0 && !isYearly && (
+                    <div className="ytm-pl-multi-bar" role="region" aria-label="Selected tracks">
+                      <button
+                        type="button"
+                        className="ytm-pl-multi-dismiss"
+                        aria-label="Dismiss selection"
+                        onClick={() => setPlSelected([])}
+                      >
+                        <X />
+                      </button>
+                      <strong>{plSelected.length} selected</strong>
+                      <div className="ytm-pl-multi-acts">
+                        <button
+                          type="button"
+                          className="pill"
+                          onClick={() => {
+                            patch({
+                              queue: [
+                                ...s.queue.filter((id) => !plSelected.includes(id)),
+                                ...plSelected,
+                              ],
+                            });
+                            M(`Added ${plSelected.length} tracks to queue`);
+                            setPlSelected([]);
+                          }}
+                        >
+                          <ListEnd /> Add to queue
+                        </button>
+                        <button
+                          type="button"
+                          className="pill danger"
+                          onClick={() => removeFromPlaylist(list, plSelected)}
+                        >
+                          <MinusCircle /> Remove from playlist
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
-              </div>
-            )}
+              );
+            })()}
           </>
         )}
 
@@ -4441,9 +5229,7 @@ export default function App() {
           </div>
         ) : !ready ? (
           <p className="ytm-loading-copy">Loading library…</p>
-        ) : page === 3 &&
-          !list &&
-          playlistNames.length > 0 ? null : !rows.length ? (
+        ) : page === 3 ? null : !rows.length ? (
           <article>
             <Music2 />
             <h3>
@@ -4542,7 +5328,11 @@ export default function App() {
                     {showHeader && <div className="group-head">{label}</div>}
                     <div
                       data-queue-id={page === 7 ? x.id : undefined}
-                      className={"row " + (s.id === x.id ? "row-active" : "")}
+                      className={
+                        "row " +
+                        (s.id === x.id ? "row-active " : "") +
+                        (page === 7 && draggingId === x.id ? "is-dragging" : "")
+                      }
                     >
                       {page === 7 && grip(x.id)}
                       <button
@@ -5020,15 +5810,27 @@ export default function App() {
                                 "queue-drag-row " +
                                 (draggingId === qx.id ? "is-dragging" : "")
                               }
-                              style={
-                                draggingId === qx.id
-                                  ? {
-                                      transform: `translate3d(0, ${dragOffsetY}px, 0) scale(1.03)`,
-                                    }
-                                  : undefined
-                              }
                               data-queue-id={qx.id}
                               key={qx.id}
+                              onPointerDown={(e) => {
+                                if (e.pointerType === "mouse" && e.button !== 0) return;
+                                const tgt = e.target as HTMLElement;
+                                if (tgt.closest("button.queue-grip, button.ytm-upnext-more")) return;
+                                beginRowDrag({
+                                  kind: "queue",
+                                  id: qx.id,
+                                  pointerId: e.pointerId,
+                                  clientY: e.clientY,
+                                  pointerType: e.pointerType,
+                                  listRoot: e.currentTarget.closest("#contents"),
+                                  scrollBox: e.currentTarget.closest(".ytm-full-queue-list") || document.scrollingElement,
+                                  gripEl: e.currentTarget.querySelector<HTMLElement>(".queue-grip"),
+                                  immediate: false,
+                                });
+                              }}
+                              onContextMenu={(e) => {
+                                if (dragRow.current) e.preventDefault();
+                              }}
                             >
                               {grip(qx.id)}
                               <button
@@ -5036,7 +5838,10 @@ export default function App() {
                                   "ytm-upnext-row " +
                                   (qx.id === s.id ? "active" : "")
                                 }
-                                onClick={() => play(qx, upNextRows, queueSource)}
+                                onClick={() => {
+                                  if (suppressRowClick.current) return;
+                                  play(qx, upNextRows, queueSource);
+                                }}
                               >
                                 <span className="thumb-wrap">
                                   <img
@@ -5368,7 +6173,7 @@ export default function App() {
                     : modal.type === "createPlaylist"
                       ? "New playlist"
                       : modal.type === "renamePlaylist"
-                        ? "Rename playlist"
+                        ? "Edit playlist"
                         : "Delete playlist"}
               </h3>
               <button aria-label="Close dialog" onClick={() => setModal(null)}>
@@ -5620,15 +6425,25 @@ export default function App() {
 
             {modal.type === "renamePlaylist" && (
               <form
+                className="ytm-pl-edit-dialog"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const err = renamePlaylist(modal.oldName, modal.newName);
+                  const err = savePlaylistMeta(
+                    modal.oldName,
+                    modal.newName,
+                    modal.description,
+                  );
                   if (err) setModal({ ...modal, error: err });
                   else setModal(null);
                 }}
               >
-                <label>
-                  Playlist name
+                <div className="ytm-pl-edit-tabs" role="tablist">
+                  <span className="ytm-pl-edit-tab active" role="tab" aria-selected="true">
+                    General
+                  </span>
+                </div>
+                <label className="ytm-pl-edit-field">
+                  <span>Title</span>
                   <input
                     autoFocus
                     value={modal.newName}
@@ -5637,20 +6452,35 @@ export default function App() {
                     }
                   />
                 </label>
+                <label className="ytm-pl-edit-field">
+                  <span>Description</span>
+                  <input
+                    placeholder="Add a description"
+                    maxLength={300}
+                    value={modal.description}
+                    onChange={(e) =>
+                      setModal({
+                        ...modal,
+                        description: e.target.value,
+                        error: "",
+                      })
+                    }
+                  />
+                </label>
                 {modal.error && (
                   <div role="alert" className="field-err">
                     {modal.error}
                   </div>
                 )}
-                <div className="modal-actions">
+                <div className="modal-actions ytm-pl-edit-actions">
                   <button
                     type="button"
-                    className="pill"
+                    className="ytm-pl-cancel-btn"
                     onClick={() => setModal(null)}
                   >
                     Cancel
                   </button>
-                  <button type="submit" className="pill primary">
+                  <button type="submit" className="ytm-pl-save-btn">
                     Save
                   </button>
                 </div>

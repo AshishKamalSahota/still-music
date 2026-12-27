@@ -136,6 +136,25 @@ function sanitizeUserStateBody(body: Record<string, unknown>, userId: string) {
         ),
       ).slice(0, 50)
     : [];
+  const rawDescs =
+    rawPrefs.playlistDescriptions &&
+    typeof rawPrefs.playlistDescriptions === "object"
+      ? (rawPrefs.playlistDescriptions as Record<string, unknown>)
+      : {};
+  const playlistDescriptions: Record<string, string> = {};
+  for (const [k, v] of Object.entries(rawDescs).slice(0, 60)) {
+    const name = k.trim().slice(0, 80);
+    if (
+      !name ||
+      name === "__proto__" ||
+      name === "constructor" ||
+      name === "prototype"
+    )
+      continue;
+    if (typeof v === "string" && v.trim()) {
+      playlistDescriptions[name] = v.trim().slice(0, 300);
+    }
+  }
   const prefs = {
     likes: stripLocalIds(rawPrefs.likes),
     dislikes: stripLocalIds(rawPrefs.dislikes),
@@ -148,6 +167,7 @@ function sanitizeUserStateBody(body: Record<string, unknown>, userId: string) {
     monthlyMixName,
     yearlyMixes,
     dismissedAutoMixes,
+    playlistDescriptions,
   };
   const rawPos = Number(body.position);
   const position = Number.isFinite(rawPos) && rawPos >= 0 ? rawPos : 0;

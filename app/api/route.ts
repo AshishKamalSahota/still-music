@@ -466,6 +466,9 @@ async function handle(r: Request) {
     const { error } = p.has("edit")
       ? await db.from("tracks").update(editFields).eq("id", b.id)
       : await db.from("requests").insert({ title, artist, album, source });
+    if (p.has("edit") && !error && b.id) {
+      artCache.delete(String(b.id));
+    }
     return error
       ? fail(error.code === "23505" ? "Already requested" : "Save failed")
       : Response.json(true);

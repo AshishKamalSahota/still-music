@@ -392,7 +392,10 @@ export default function App() {
     [playerTab, setPlayerTab] = useState<"upnext" | "related">("upnext"),
     [searchTab, setSearchTab] = useState<"library" | "spotify">("library"),
     [addStatus, setAddStatus] = useState<
-      Record<string, "adding" | "uploaded" | "exists" | "failed">
+      Record<
+        string,
+        "adding" | "uploaded" | "exists" | "updating" | "updated" | "failed"
+      >
     >({}),
     [quickPicksPage, setQuickPicksPage] = useState(0),
     [mobileSheet, setMobileSheet] = useState<"player" | "queue">("player"),
@@ -2490,6 +2493,151 @@ export default function App() {
       })
       .catch((e: Error) => M(e.message || String(e)))
       .finally(() => setSearching(false));
+  }
+
+  function findLibraryMatch(ext: Track, library: Track[]): Track | undefined {
+    const VERSION_TAGS = [
+      "remix",
+      "slowed",
+      "reverb",
+      "lofi",
+      "lo-fi",
+      "mashup",
+      "live",
+      "acoustic",
+      "instrumental",
+      "karaoke",
+      "unplugged",
+      "reprise",
+      "extended",
+      "dance mix",
+      "nightcore",
+      "8d",
+      "sped up",
+      "cover",
+    ];
+    const versionKey = (raw: string) => {
+      const s = raw.toLowerCase();
+      return VERSION_TAGS.filter((tag) => s.includes(tag)).join("|");
+    };
+    const normTitle = (raw: string) =>
+      raw
+        .toLowerCase()
+        .replace(/[\(\[][^\)\]]*(from |feat\.?|ft\.?|original|motion picture|soundtrack|ost)[^\)\]]*[\)\]]/gi, " ")
+        .replace(/\s+-\s+(single|ep)$/i, "")
+        .replace(/\bfrom\s+["']?[^"'\(\)\[\]-]+["']?$/i, "")
+        .replace(/[^a-z0-9\u0900-\u097f]+/g, " ")
+        .trim();
+    const artistTokens = (raw: string) =>
+      new Set(
+        raw
+          .toLowerCase()
+          .split(/,|&|\bfeat\.?\b|\bft\.?\b|\bx\b|\band\b|\||\/|;/i)
+          .map((part) => part.replace(/[^a-z0-9\u0900-\u097f]+/g, " ").trim())
+          .filter(
+            (part) =>
+              part.length >= 2 &&
+              part !== "unknown artist" &&
+              part !== "unknown" &&
+              part !== "various artists",
+          ),
+      );
+
+    const extBase = normTitle(ext.title || "");
+    if (!extBase) return undefined;
+    const extVer = versionKey(ext.title || "");
+    const extArtists = artistTokens(ext.artist || "");
+    const extFull = (ext.title || "").trim().toLowerCase();
+
+    let best: Track | undefined;
+    let bestScore = 0;
+    for (const lib of library) {
+      if (lib.source) continue;
+      if (normTitle(lib.title || "") !== extBase) continue;
+      if (versionKey(lib.title || "") !== extVer) continue;
+      const libArtists = artistTokens(lib.artist || "");
+      const hasOverlap =
+        libArtists.size === 0 ||
+        Array.from(extArtists).some(
+          (a) =>
+            libArtists.has(a) ||
+            Array.from(libArtists).some((b) => b.includes(a) || a.includes(b)),
+        );
+      if (!hasOverlap) continue;
+      let score = 10;
+      if ((lib.title || "").trim().toLowerCase() === extFull) score += 5;
+      if (Array.from(extArtists).some((a) => libArtists.has(a))) score += 3;
+      if (score > bestScore) {
+        bestScore = score;
+        best = lib;
+      }
+    }
+    return best;
+  }
+
+  async function updateLibraryTrackArt(ext: Track, libTrack: Track) {
+    const id = ext.id;
+    if (!id || addStatus[id] === "updating") return;
+    const newArt = (ext.art || "").trim();
+    if (!newArt || !isValidHttpsUrl(newArt)) {
+      M("No high-resolution HTTPS artwork available for this result.");
+      return;
+    }
+    setAddStatus((cur) => ({ ...cur, [id]: "updating" }));
+    try {
+      const bustedArt = libTrack.id.startsWith("local:")
+        ? newArt
+        : "/api?art=" +
+          encodeURIComponent(libTrack.id) +
+          "&v=" +
+          Date.now();
+      const updatedRow: Track = {
+        ...libTrack,
+        art: bustedArt,
+      };
+      if (libTrack.id.startsWith("local:")) {
+        await set("track:" + libTrack.id, updatedRow);
+        setLocalTracks((old) =>
+          old.map((v) => (v.id === libTrack.id ? updatedRow : v)),
+        );
+      } else {
+        await api("edit", {
+          id: libTrack.id,
+          title: libTrack.title,
+          artist: libTrack.artist,
+          album: libTrack.album,
+          year: libTrack.year,
+          genre: libTrack.genre,
+          duration: libTrack.duration,
+          art: newArt,
+          clearArt: false,
+        });
+        setCloudTracks((old) => {
+          const next = old.map((v) => (v.id === libTrack.id ? updatedRow : v));
+          set("cloud:tracks", next).catch(() => {});
+          return next;
+        });
+        fetch(bustedArt, { cache: "reload" }).catch(() => {});
+      }
+      setBadArt((old) => {
+        const next = { ...old };
+        let changed = false;
+        if (libTrack.art && next[libTrack.art]) {
+          delete next[libTrack.art];
+          changed = true;
+        }
+        if (next[bustedArt]) {
+          delete next[bustedArt];
+          changed = true;
+        }
+        return changed ? next : old;
+      });
+      setAddStatus((cur) => ({ ...cur, [id]: "updated" }));
+      M('Updated artwork for "' + (libTrack.title || "track") + '".');
+    } catch (e) {
+      setAddStatus((cur) => ({ ...cur, [id]: "failed" }));
+      M((e as Error)?.message || "Could not update artwork.");
+    }
   }
 
   async function addSpotifyTrack(x: Track) {
@@ -5374,7 +5522,12 @@ export default function App() {
                         </span>
                         <span>
                           {x.title || "Untitled track"}
-                          <small>{x.artist || "Unknown artist"}</small>
+                          <small>
+                            {x.artist || "Unknown artist"}
+                            {x.source && findLibraryMatch(x, tracks)
+                              ? " • In library"
+                              : ""}
+                          </small>
                         </span>
                       </button>
                       <span className="album">{x.album}</span>
@@ -5383,6 +5536,40 @@ export default function App() {
                       ) : x.source ? (
                         (() => {
                           const st = addStatus[x.id];
+                          const libMatch = findLibraryMatch(x, tracks);
+                          if (libMatch) {
+                            return (
+                              <button
+                                type="button"
+                                className={
+                                  "pill " + (st === "updated" ? "primary" : "")
+                                }
+                                disabled={st === "updating" || st === "updated"}
+                                title={`Upgrade cover art on "${libMatch.title}"`}
+                                onClick={() =>
+                                  updateLibraryTrackArt(x, libMatch)
+                                }
+                              >
+                                {st === "updating" ? (
+                                  <>
+                                    <Loader2 className="spin" /> Updating…
+                                  </>
+                                ) : st === "updated" ? (
+                                  <>
+                                    <Check /> Updated
+                                  </>
+                                ) : st === "failed" ? (
+                                  <>
+                                    <RefreshCw /> Retry art
+                                  </>
+                                ) : (
+                                  <>
+                                    <RefreshCw /> Update art
+                                  </>
+                                )}
+                              </button>
+                            );
+                          }
                           return (
                             <button
                               type="button"

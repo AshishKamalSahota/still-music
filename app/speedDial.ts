@@ -10,24 +10,84 @@ type DialControls = {
   hidden: string[];
 };
 
-// STILL Android 0.11 scoring. Capture passive signals only at page load.
-// Pins and exclusions remain live because they explicitly edit the dial.
+function seededHash(key: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < key.length; i++) {
+    h ^= key.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return ((h >>> 0) % 10000) / 10000;
+}
+
+function primaryArtist(artist?: string): string {
+  return (artist || "")
+    .toLowerCase()
+    .split(/,|&|\bfeat\.?\b|\bft\.?\b|\bx\b/i)[0]
+    .trim();
+}
+
+// Capture passive signals only at page load so Speed Dial stays stable during a session.
+// Logarithmic scoring + session rotation prevents the same top-played songs from freezing forever.
 export function dialScores({ counts, likes }: DialSignals) {
-  const scores = new Map(Object.entries(counts).map(([id, n]) => [id, 3 * n]));
-  for (const id of new Set(likes)) scores.set(id, (scores.get(id) ?? 0) + 2);
+  const scores = new Map<string, number>();
+  for (const [id, n] of Object.entries(counts)) {
+    if (n > 0) scores.set(id, Math.log1p(n) * 2.2);
+  }
+  for (const id of new Set(likes)) {
+    scores.set(id, (scores.get(id) ?? 0) + 2.4);
+  }
   return scores;
 }
 
-export function rankSpeedDial<T extends { id: string }>(
+export function rankSpeedDial<T extends { id: string; artist?: string }>(
   tracks: readonly T[],
   scores: ReadonlyMap<string, number>,
   controls: DialControls,
+  options: { sessionSeed?: number; limit?: number } = {},
 ) {
+  const limit = options.limit ?? 27;
+  const seed = options.sessionSeed ?? 0;
   const pins = new Set(controls.pins);
-  const excluded = new Set([...controls.dislikes, ...controls.avoid, ...controls.hidden]);
-  const score = (id: string) => (scores.get(id) ?? 0) + (pins.has(id) ? 100000 : 0);
-  return tracks
+  const excluded = new Set([
+    ...controls.dislikes,
+    ...controls.avoid,
+    ...controls.hidden,
+  ]);
+  const ranked = tracks
     .filter((song) => !excluded.has(song.id))
-    .sort((a, b) => score(b.id) - score(a.id))
-    .slice(0, 6);
+    .map((song) => {
+      const base = scores.get(song.id) ?? 0;
+      const rotation = seed ? seededHash(`${seed}:dial:${song.id}`) * 2.6 : 0;
+      const pinBoost = pins.has(song.id) ? 100000 : 0;
+      return { song, score: pinBoost + base + rotation };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  // Artist diversity pass: avoid packing the same artist repeatedly at the top.
+  const picked: T[] = [];
+  const artistCounts = new Map<string, number>();
+  const deferred: typeof ranked = [];
+
+  for (const item of ranked) {
+    if (picked.length >= limit) break;
+    const artist = primaryArtist(item.song.artist);
+    const maxForArtist = picked.length < 9 ? 2 : 3;
+    if (
+      !pins.has(item.song.id) &&
+      artist &&
+      (artistCounts.get(artist) ?? 0) >= maxForArtist
+    ) {
+      deferred.push(item);
+      continue;
+    }
+    picked.push(item.song);
+    if (artist) artistCounts.set(artist, (artistCounts.get(artist) ?? 0) + 1);
+  }
+
+  for (const item of deferred) {
+    if (picked.length >= limit) break;
+    picked.push(item.song);
+  }
+
+  return picked;
 }

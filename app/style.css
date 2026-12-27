@@ -621,8 +621,24 @@ h3 {
 
 .ytm-dial-grid {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-auto-flow: column;
+  grid-template-rows: repeat(2, auto);
+  grid-auto-columns: calc((100% - 80px) / 6);
   gap: 16px;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  scroll-behavior: smooth;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: 2px;
+}
+
+.ytm-dial-grid::-webkit-scrollbar {
+  display: none;
+}
+
+.ytm-dial-grid .dial-wrap {
+  scroll-snap-align: start;
 }
 
 .ytm-dial-card {
@@ -2080,13 +2096,29 @@ footer.full {
   transform: scale(1);
 }
 
-.ytm-mix-card strong {
+.ytm-mix-card strong,
+.ytm-mix-title {
   font-size: 14px;
   font-weight: 600;
   color: #ffffff;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.ytm-mix-title {
+  background: none;
+  border: 0;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  display: block;
+  width: 100%;
+  font-family: inherit;
+}
+
+.ytm-mix-title:hover {
+  text-decoration: underline;
 }
 
 .ytm-mix-card small {
@@ -2301,7 +2333,7 @@ footer.full .seek {
 
 @media (max-width: 1220px) {
   .ytm-dial-grid {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-auto-columns: calc((100% - 48px) / 4);
   }
 }
 
@@ -2444,8 +2476,12 @@ footer.full .seek {
   }
 
   .ytm-dial-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-auto-columns: calc((100% - 20px) / 3);
     gap: 10px;
+  }
+
+  .ytm-dial-arrows {
+    display: none;
   }
 
   .ytm-home-grid {
@@ -3053,7 +3089,8 @@ footer {
     gap: 20px;
   }
 
-  .ytm-mix-card strong {
+  .ytm-mix-card strong,
+  .ytm-mix-title {
     font-size: 16px;
   }
 

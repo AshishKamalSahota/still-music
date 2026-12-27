@@ -86,6 +86,53 @@ function sanitizeUserStateBody(body: Record<string, unknown>, userId: string) {
     const n = Number(v);
     if (Number.isFinite(n) && n > 0) counts[k] = Math.floor(n);
   }
+  const rawMonthly =
+    rawPrefs.monthlyCounts && typeof rawPrefs.monthlyCounts === "object"
+      ? (rawPrefs.monthlyCounts as Record<string, unknown>)
+      : {};
+  const monthlyKeys = Object.keys(rawMonthly)
+    .filter((k) => /^\d{4}-(0[1-9]|1[0-2])$/.test(k))
+    .sort()
+    .slice(-18);
+  const monthlyCounts: Record<string, Record<string, number>> = {};
+  for (const mk of monthlyKeys) {
+    const bucket = rawMonthly[mk];
+    if (!bucket || typeof bucket !== "object") continue;
+    const cleanBucket: Record<string, number> = {};
+    for (const [id, v] of Object.entries(bucket as Record<string, unknown>).slice(0, 500)) {
+      if (!id || id.startsWith("local:")) continue;
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) cleanBucket[id] = Math.floor(n);
+    }
+    if (Object.keys(cleanBucket).length) monthlyCounts[mk] = cleanBucket;
+  }
+  const monthlyMixKey =
+    typeof rawPrefs.monthlyMixKey === "string" &&
+    /^\d{4}-(0[1-9]|1[0-2])$/.test(rawPrefs.monthlyMixKey)
+      ? rawPrefs.monthlyMixKey
+      : "";
+  const monthlyMixName =
+    typeof rawPrefs.monthlyMixName === "string"
+      ? rawPrefs.monthlyMixName.trim().slice(0, 60)
+      : "";
+  const yearlyMixes = Array.isArray(rawPrefs.yearlyMixes)
+    ? Array.from(
+        new Set(
+          rawPrefs.yearlyMixes
+            .map((y) => String(y || "").trim())
+            .filter((y) => /^\d{4}$/.test(y)),
+        ),
+      ).slice(0, 30)
+    : [];
+  const dismissedAutoMixes = Array.isArray(rawPrefs.dismissedAutoMixes)
+    ? Array.from(
+        new Set(
+          rawPrefs.dismissedAutoMixes
+            .map((n) => String(n || "").trim().slice(0, 80))
+            .filter(Boolean),
+        ),
+      ).slice(0, 50)
+    : [];
   const prefs = {
     likes: stripLocalIds(rawPrefs.likes),
     dislikes: stripLocalIds(rawPrefs.dislikes),
@@ -93,6 +140,11 @@ function sanitizeUserStateBody(body: Record<string, unknown>, userId: string) {
     pins: stripLocalIds(rawPrefs.pins).slice(0, 12),
     hidden: stripLocalIds(rawPrefs.hidden),
     avoid: stripLocalIds(rawPrefs.avoid),
+    monthlyCounts,
+    monthlyMixKey,
+    monthlyMixName,
+    yearlyMixes,
+    dismissedAutoMixes,
   };
   const rawPos = Number(body.position);
   const position = Number.isFinite(rawPos) && rawPos >= 0 ? rawPos : 0;

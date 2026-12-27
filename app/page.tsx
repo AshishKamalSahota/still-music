@@ -224,6 +224,11 @@ type PrefsState = {
   pins: string[];
   hidden: string[];
   avoid: string[];
+  monthlyCounts?: Record<string, Record<string, number>>;
+  monthlyMixKey?: string;
+  monthlyMixName?: string;
+  yearlyMixes?: string[];
+  dismissedAutoMixes?: string[];
 };
 
 const emptyPrefs: PrefsState = {
@@ -233,7 +238,67 @@ const emptyPrefs: PrefsState = {
   pins: [],
   hidden: [],
   avoid: [],
+  monthlyCounts: {},
+  monthlyMixKey: "",
+  monthlyMixName: "",
+  yearlyMixes: [],
+  dismissedAutoMixes: [],
 };
+
+const MONTH_NAMES = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+
+function localMonthKey(d = new Date()): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function prevMonthInfo(d = new Date()): { key: string; name: string } {
+  const prev = new Date(d.getFullYear(), d.getMonth() - 1, 1);
+  return {
+    key: localMonthKey(prev),
+    name: `${MONTH_NAMES[prev.getMonth()]} Mix`,
+  };
+}
+
+function isYearlyMixName(name: string, yearlyMixes?: string[]): boolean {
+  if (/^\d{4} Mix$/.test(name)) return true;
+  return (yearlyMixes || []).some((y) => `${y} Mix` === name);
+}
+
+function pruneMonthlyCounts(
+  raw?: Record<string, Record<string, number>>,
+): Record<string, Record<string, number>> {
+  if (!raw || typeof raw !== "object") return {};
+  const keys = Object.keys(raw)
+    .filter((k) => /^\d{4}-(0[1-9]|1[0-2])$/.test(k))
+    .sort()
+    .slice(-18);
+  const out: Record<string, Record<string, number>> = {};
+  for (const mk of keys) {
+    const bucket = raw[mk];
+    if (!bucket || typeof bucket !== "object") continue;
+    const clean: Record<string, number> = {};
+    for (const [id, v] of Object.entries(bucket)) {
+      if (!id || id.startsWith("local:")) continue;
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) clean[id] = Math.floor(n);
+    }
+    if (Object.keys(clean).length) out[mk] = clean;
+  }
+  return out;
+}
 
 type CloudUserState = {
   app_state?: Partial<AppState> | null;
@@ -330,15 +395,10 @@ export default function App() {
     [trackAnim, setTrackAnim] = useState<"" | "next" | "prev">(""),
     [draggingId, setDraggingId] = useState(""),
     [dragOffsetY, setDragOffsetY] = useState(0),
+    [sessionSeed] = useState(() => Math.floor(Math.random() * 1e9)),
+    dialGridRef = useRef<HTMLDivElement>(null),
     [dialSnapshot, setDialSnapshot] = useState(() => dialScores(emptyPrefs)),
-    [prefs, setPrefs] = useState({
-      likes: [] as string[],
-      dislikes: [] as string[],
-      counts: {} as Record<string, number>,
-      pins: [] as string[],
-      hidden: [] as string[],
-      avoid: [] as string[],
-    }),
+    [prefs, setPrefs] = useState<PrefsState>(emptyPrefs),
     [menuTrack, setMenuTrack] = useState<Track | null>(null);
 
   const audio = useRef<HTMLAudioElement>(null),
@@ -645,6 +705,34 @@ export default function App() {
       pins: stripLocal(p.pins).slice(0, 12),
       hidden: stripLocal(p.hidden),
       avoid: stripLocal(p.avoid),
+      monthlyCounts: pruneMonthlyCounts(p.monthlyCounts),
+      monthlyMixKey:
+        typeof p.monthlyMixKey === "string" &&
+        /^\d{4}-(0[1-9]|1[0-2])$/.test(p.monthlyMixKey)
+          ? p.monthlyMixKey
+          : "",
+      monthlyMixName:
+        typeof p.monthlyMixName === "string"
+          ? p.monthlyMixName.trim().slice(0, 60)
+          : "",
+      yearlyMixes: Array.isArray(p.yearlyMixes)
+        ? Array.from(
+            new Set(
+              p.yearlyMixes
+                .map((y) => String(y || "").trim())
+                .filter((y) => /^\d{4}$/.test(y)),
+            ),
+          ).slice(0, 30)
+        : [],
+      dismissedAutoMixes: Array.isArray(p.dismissedAutoMixes)
+        ? Array.from(
+            new Set(
+              p.dismissedAutoMixes
+                .map((n) => String(n || "").trim().slice(0, 80))
+                .filter(Boolean),
+            ),
+          ).slice(0, 50)
+        : [],
     };
   }
 
@@ -712,6 +800,21 @@ export default function App() {
       pins: Array.isArray(rawPrefs.pins) ? rawPrefs.pins : [],
       hidden: Array.isArray(rawPrefs.hidden) ? rawPrefs.hidden : [],
       avoid: Array.isArray(rawPrefs.avoid) ? rawPrefs.avoid : [],
+      monthlyCounts: pruneMonthlyCounts(rawPrefs.monthlyCounts),
+      monthlyMixKey:
+        typeof rawPrefs.monthlyMixKey === "string" ? rawPrefs.monthlyMixKey : "",
+      monthlyMixName:
+        typeof rawPrefs.monthlyMixName === "string"
+          ? rawPrefs.monthlyMixName
+          : "",
+      yearlyMixes: Array.isArray(rawPrefs.yearlyMixes)
+        ? rawPrefs.yearlyMixes.filter((y): y is string => /^\d{4}$/.test(y))
+        : [],
+      dismissedAutoMixes: Array.isArray(rawPrefs.dismissedAutoMixes)
+        ? rawPrefs.dismissedAutoMixes.filter(
+            (n): n is string => typeof n === "string" && !!n.trim(),
+          )
+        : [],
     };
     if (nextState.volume > 0) lastVol.current = nextState.volume;
     skipNextCloudPush.current = true;
@@ -1192,6 +1295,9 @@ export default function App() {
       };
 
       const queuedSet = new Set(s.queue);
+      const veryRecentIds = new Set(s.history.slice(0, 10));
+      const midRecentIds = new Set(s.history.slice(10, 30));
+      const oldRecentIds = new Set(s.history.slice(30, 60));
       const scoreTrack = (x: Track) => {
         const artistLower = (x.artist || "").trim().toLowerCase();
         const xArtists = splitArtists(x.artist);
@@ -1201,18 +1307,26 @@ export default function App() {
         const xAlbum = (x.album || "").trim().toLowerCase();
         const xGenre = (x.genre || "").trim().toLowerCase();
         const xYear = Number(x.year) || 0;
-        let score = tieScore(seed.id + ":" + x.id);
-        if (seedArtistExact && artistLower === seedArtistExact) score += 7;
-        else if (sharedArtists > 0) score += 4 * sharedArtists;
-        if (seedAlbum && xAlbum === seedAlbum) score += 3.5;
-        if (seedGenre && xGenre === seedGenre) score += 3;
-        if (seedYear && xYear && Math.abs(seedYear - xYear) <= 4) score += 1.2;
-        if (xArtists.some((a) => tasteArtists.has(a))) score += 1.8;
-        if (xGenre && tasteGenres.has(xGenre)) score += 1.4;
-        if (prefs.likes.includes(x.id)) score += 1.5;
-        if ((prefs.counts[x.id] || 0) > 0) score += 0.5;
-        if (recentIds.has(x.id)) score -= 6;
-        else if (olderHistoryIds.has(x.id)) score -= 2.5;
+        const playCount = prefs.counts[x.id] || 0;
+        const isLiked = prefs.likes.includes(x.id);
+        const isUnheard = playCount === 0 && !s.history.includes(x.id);
+        // Session-seeded jitter keeps radio fresh on every load instead of looping forever.
+        let score = tieScore(`${seed.id}:${sessionSeed}:${x.id}`) * 3.8;
+        if (seedArtistExact && artistLower === seedArtistExact) score += 4.0;
+        else if (sharedArtists > 0) score += 2.8 * Math.min(2, sharedArtists);
+        if (seedAlbum && xAlbum === seedAlbum) score += 2.0;
+        if (seedGenre && xGenre === seedGenre) score += 2.8;
+        if (seedYear && xYear && Math.abs(seedYear - xYear) <= 5) score += 1.4;
+        if (xArtists.some((a) => tasteArtists.has(a))) score += 1.6;
+        if (xGenre && tasteGenres.has(xGenre)) score += 1.5;
+        if (isLiked) score += 1.8;
+        // YT Music-style discovery + overplay fatigue.
+        if (isUnheard) score += 3.0;
+        if (playCount > 0) score -= Math.min(4, Math.log1p(playCount) * 0.85);
+        // Strong recency cooldown so the same songs never repeat back-to-back.
+        if (veryRecentIds.has(x.id)) score -= 14;
+        else if (midRecentIds.has(x.id)) score -= 7;
+        else if (oldRecentIds.has(x.id)) score -= 3.5;
         return score;
       };
 
@@ -1221,24 +1335,35 @@ export default function App() {
         .map((x) => ({ x, score: scoreTrack(x) }))
         .sort((a, b) => b.score - a.score);
 
-      const diversified: Track[] = [];
-      const waiting = [...rankedCandidates];
-      let lastArtist = "";
-      while (waiting.length && diversified.length < 30) {
-        let pickIdx = 0;
-        if (lastArtist && waiting.length > 1) {
-          const altIdx = waiting.findIndex(
-            (entry, idx) =>
-              idx <= 4 &&
-              (entry.x.artist || "").trim().toLowerCase() !== lastArtist &&
-              waiting[0].score - entry.score <= 3,
-          );
-          if (altIdx > 0) pickIdx = altIdx;
+      const diversifyByArtist = (
+        pool: { x: Track; score: number }[],
+        maxItems: number,
+      ) => {
+        const out: Track[] = [];
+        const waiting = [...pool];
+        const recentArtists: string[] = [];
+        while (waiting.length && out.length < maxItems) {
+          let pickIdx = 0;
+          if (recentArtists.length > 0 && waiting.length > 1) {
+            const altIdx = waiting.findIndex((entry, idx) => {
+              if (idx > 12) return false;
+              const a = (entry.x.artist || "").trim().toLowerCase();
+              return (
+                !recentArtists.includes(a) &&
+                waiting[0].score - entry.score <= 5.5
+              );
+            });
+            if (altIdx > 0) pickIdx = altIdx;
+          }
+          const [picked] = waiting.splice(pickIdx, 1);
+          out.push(picked.x);
+          recentArtists.push((picked.x.artist || "").trim().toLowerCase());
+          if (recentArtists.length > 3) recentArtists.shift();
         }
-        const [picked] = waiting.splice(pickIdx, 1);
-        diversified.push(picked.x);
-        lastArtist = (picked.x.artist || "").trim().toLowerCase();
-      }
+        return out;
+      };
+
+      const diversified = diversifyByArtist(rankedCandidates, 30);
 
       const genreCounts = new Map<string, number>();
       for (const item of diversified) {
@@ -1308,12 +1433,13 @@ export default function App() {
         15,
       );
 
-      const related = tracks
-        .filter((x) => x.id !== s.id && allowed(x))
-        .map((x) => ({ x, score: scoreTrack(x) }))
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 12)
-        .map((entry) => entry.x);
+      const related = diversifyByArtist(
+        tracks
+          .filter((x) => x.id !== s.id && allowed(x))
+          .map((x) => ({ x, score: scoreTrack(x) }))
+          .sort((a, b) => b.score - a.score),
+        12,
+      );
 
       return {
         automixPool: diversified,
@@ -1321,7 +1447,7 @@ export default function App() {
         automixTracks: finalAutomix,
         relatedTracks: related,
       };
-    }, [tracks, t, s.id, s.queue, s.history, prefs, queueChip]);
+    }, [tracks, t, s.id, s.queue, s.history, prefs, queueChip, sessionSeed]);
 
   const automixIdsKey = automixTracks
     .slice(0, 3)
@@ -1864,6 +1990,8 @@ export default function App() {
   }
 
   function renamePlaylist(oldName: string, newName: string) {
+    if (isYearlyMixName(oldName, prefs.yearlyMixes))
+      return "Yearly mixes are permanent and cannot be renamed.";
     const trimmed = newName.trim();
     if (!trimmed) return "Enter a playlist name.";
     if (!isValidPlaylistName(trimmed)) return "Invalid playlist name.";
@@ -1880,10 +2008,25 @@ export default function App() {
   }
 
   function deletePlaylist(name: string) {
+    if (isYearlyMixName(name, prefs.yearlyMixes)) {
+      M(`"${name}" is a permanent yearly playlist and cannot be deleted.`);
+      return;
+    }
     const nextLists = { ...s.lists };
     delete nextLists[name];
     patch({ lists: nextLists });
     if (list === name) L("");
+    if (
+      autoMixCandidates.some((m) => m.title === name) &&
+      !(prefs.dismissedAutoMixes || []).includes(name)
+    ) {
+      remember({
+        ...prefs,
+        dismissedAutoMixes: [...(prefs.dismissedAutoMixes || []), name].slice(
+          -50,
+        ),
+      });
+    }
   }
 
   const trimmedQ = q.trim().toLowerCase();
@@ -2078,23 +2221,112 @@ export default function App() {
     }
   }, []);
   const { speedDialTracks, quickPicks } = useMemo(() => {
-    const order = new Map(tracks.map((x, idx) => [x.id, idx]));
-    const ranked = tracks
+    const hashScore = (key: string) => {
+      let h = 2166136261;
+      for (let i = 0; i < key.length; i++) {
+        h ^= key.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return ((h >>> 0) % 10000) / 10000;
+    };
+    const splitArtists = (artist = "") =>
+      artist
+        .toLowerCase()
+        .split(/,|&|\bfeat\.?\b|\bft\.?\b|\bx\b|\|/i)
+        .map((part) => part.trim())
+        .filter((part) => part.length >= 3);
+
+    // Build taste profile from liked/pinned/frequently played tracks.
+    const tasteArtists = new Set<string>();
+    const tasteGenres = new Set<string>();
+    for (const x of tracks) {
+      if (
+        prefs.likes.includes(x.id) ||
+        prefs.pins.includes(x.id) ||
+        (prefs.counts[x.id] || 0) >= 2
+      ) {
+        for (const a of splitArtists(x.artist)) tasteArtists.add(a);
+        const g = (x.genre || "").trim().toLowerCase();
+        if (g) tasteGenres.add(g);
+      }
+    }
+
+    const veryRecent = new Set(s.history.slice(0, 10));
+    const midRecent = new Set(s.history.slice(10, 30));
+    const scored = tracks
       .filter(allowed)
-      .sort(
-        (a, b) =>
-          (prefs.counts[b.id] || 0) - (prefs.counts[a.id] || 0) ||
-          Number(prefs.likes.includes(b.id)) -
-            Number(prefs.likes.includes(a.id)) ||
-          Number(s.history.includes(b.id)) - Number(s.history.includes(a.id)) ||
-          (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0),
-      );
-    const speedDialTracks = rankSpeedDial(tracks, dialSnapshot, prefs);
+      .map((x) => {
+        const count = prefs.counts[x.id] || 0;
+        const isLiked = prefs.likes.includes(x.id);
+        const isUnheard = count === 0 && !s.history.includes(x.id);
+        const xArtists = splitArtists(x.artist);
+        const xGenre = (x.genre || "").trim().toLowerCase();
+        let score = hashScore(`${sessionSeed}:qp:${x.id}`) * 3.8;
+        // Logarithmic familiarity instead of raw play-count leaderboard.
+        score += Math.log1p(count) * 1.4;
+        if (isLiked) score += 2.5;
+        // Strong discovery boost for unheard tracks in your library.
+        if (isUnheard) score += 3.2;
+        if (xArtists.some((a) => tasteArtists.has(a))) score += 2.0;
+        if (xGenre && tasteGenres.has(xGenre)) score += 1.6;
+        // Recency cooldown so the same songs stop hogging Quick picks.
+        if (veryRecent.has(x.id)) score -= 4.5;
+        else if (midRecent.has(x.id)) score -= 2.0;
+        return { x, score, isFamiliar: isLiked || count > 0 };
+      })
+      .sort((a, b) => b.score - a.score);
+
+    // Interleave familiar favorites + fresh discovery (~60/40) with artist diversity.
+    const familiar = scored.filter((e) => e.isFamiliar);
+    const fresh = scored.filter((e) => !e.isFamiliar);
+    const speedDialTracks = rankSpeedDial(tracks, dialSnapshot, prefs, {
+      sessionSeed,
+      limit: 27,
+    });
     const dialIds = new Set(speedDialTracks.map((x) => x.id));
-    const nonDial = ranked.filter((x) => !dialIds.has(x.id));
-    const quickPicks = nonDial.length >= 4 ? nonDial : ranked;
-    return { speedDialTracks, quickPicks };
-  }, [tracks, prefs, s.history, dialSnapshot]);
+    const takeDiverse = (list: typeof scored, exclude: Set<string>) =>
+      list.filter((e) => !exclude.has(e.x.id));
+    const famPool = takeDiverse(familiar, dialIds);
+    const freshPool = takeDiverse(fresh, dialIds);
+
+    const quickPicks: Track[] = [];
+    const recentArtists: string[] = [];
+    const pullNext = (pool: typeof scored) => {
+      if (!pool.length) return null;
+      let idx = 0;
+      if (recentArtists.length > 0 && pool.length > 1) {
+        const alt = pool.findIndex(
+          (entry, i) =>
+            i <= 10 &&
+            !recentArtists.includes(
+              (entry.x.artist || "").trim().toLowerCase(),
+            ),
+        );
+        if (alt > 0) idx = alt;
+      }
+      const [picked] = pool.splice(idx, 1);
+      recentArtists.push((picked.x.artist || "").trim().toLowerCase());
+      if (recentArtists.length > 4) recentArtists.shift();
+      return picked.x;
+    };
+
+    let step = 0;
+    while (famPool.length || freshPool.length) {
+      const wantFresh = step % 5 === 1 || step % 5 === 3;
+      const next = wantFresh
+        ? pullNext(freshPool) || pullNext(famPool)
+        : pullNext(famPool) || pullNext(freshPool);
+      if (!next) break;
+      quickPicks.push(next);
+      step++;
+    }
+
+    const fallback = scored.map((e) => e.x);
+    return {
+      speedDialTracks,
+      quickPicks: quickPicks.length >= 4 ? quickPicks : fallback,
+    };
+  }, [tracks, prefs, s.history, dialSnapshot, sessionSeed]);
   const listen = useRef({ id: "", pos: 0, seconds: 0, counted: false });
   function recordListen(a: HTMLAudioElement) {
     if (!s.id || a.paused || a.seeking) return;
@@ -2107,10 +2339,17 @@ export default function App() {
     if (!run.counted && run.seconds >= Math.min(30, (a.duration || 60) / 2)) {
       run.counted = true;
       const trackId = s.id;
+      const mk = localMonthKey();
       setPrefs((cur) => {
-        const next = {
+        const curMonthly = cur.monthlyCounts || {};
+        const curBucket = curMonthly[mk] || {};
+        const next: PrefsState = {
           ...cur,
           counts: { ...cur.counts, [trackId]: (cur.counts[trackId] || 0) + 1 },
+          monthlyCounts: pruneMonthlyCounts({
+            ...curMonthly,
+            [mk]: { ...curBucket, [trackId]: (curBucket[trackId] || 0) + 1 },
+          }),
         };
         localStorage.setItem("still-dial", JSON.stringify(next));
         return next;
@@ -2166,27 +2405,14 @@ export default function App() {
                   ? homeFilteredTracks
                   : tracks;
 
-  const homeMixes = useMemo(() => {
+  const autoMixCandidates = useMemo(() => {
     if (tracks.length < 4) return [];
     const out: {
       id: string;
       title: string;
       subtitle: string;
       items: Track[];
-      playlistName?: string;
     }[] = [];
-    for (const name of Object.keys(s.lists).slice(0, 4)) {
-      const items = resolve(s.lists[name] || []);
-      if (items.length) {
-        out.push({
-          id: "pl:" + name,
-          title: name,
-          subtitle: `Playlist • ${items.length} ${items.length === 1 ? "song" : "songs"}`,
-          items,
-          playlistName: name,
-        });
-      }
-    }
     const likedList = resolve(prefs.likes).filter(allowed);
     if (likedList.length >= 2) {
       out.push({
@@ -2248,8 +2474,214 @@ export default function App() {
         items: forgotten.slice(0, 15),
       });
     }
-    return out.slice(0, 8);
-  }, [tracks, s.lists, s.history, prefs]);
+    return out;
+  }, [tracks, prefs.likes, prefs.dislikes, prefs.avoid, s.history]);
+
+  // Auto-create:
+  // 1) Monthly top-25 mix on the 1st of each month (deletes the previous auto-monthly mix).
+  // 2) Permanent yearly top-25 mix in December (never auto-deleted or manually deletable).
+  // 3) Real playlists for every "Mixes for you" card (unless dismissed by the user).
+  useEffect(() => {
+    if (!ready || !tracks.length) return;
+    if (cloud && (!sessionVerified || !cloudStateReady.current)) return;
+
+    const allowedTracks = tracks.filter(allowed);
+    if (!allowedTracks.length) return;
+    const validIds = new Set(allowedTracks.map((x) => x.id));
+    const historyOrder = new Map<string, number>();
+    s.history.forEach((id, idx) => {
+      if (!historyOrder.has(id)) historyOrder.set(id, idx);
+    });
+    const likeSet = new Set(prefs.likes);
+
+    const buildTopIds = (primary: Record<string, number>, maxCount = 25) => {
+      const picked: string[] = [];
+      const seen = new Set<string>();
+      const push = (id: string) => {
+        if (picked.length < maxCount && validIds.has(id) && !seen.has(id)) {
+          seen.add(id);
+          picked.push(id);
+        }
+      };
+      // 1) Period-specific plays descending.
+      Object.entries(primary)
+        .filter(([id, n]) => n > 0 && validIds.has(id))
+        .sort((a, b) => b[1] - a[1])
+        .forEach(([id]) => push(id));
+      // 2) Fallback fill from all-time play counts, likes, then recent history.
+      if (picked.length < maxCount) {
+        [...allowedTracks]
+          .sort(
+            (a, b) =>
+              (prefs.counts[b.id] || 0) - (prefs.counts[a.id] || 0) ||
+              Number(likeSet.has(b.id)) - Number(likeSet.has(a.id)) ||
+              (historyOrder.get(a.id) ?? 99999) -
+                (historyOrder.get(b.id) ?? 99999),
+          )
+          .forEach((tr) => push(tr.id));
+      }
+      return picked;
+    };
+
+    const now = new Date();
+    const prev = prevMonthInfo(now);
+    const currentLists = s.lists;
+    let listsChanged = false;
+    let prefsChanged = false;
+    const nextLists: Record<string, string[]> = { ...currentLists };
+    let nextPrefs: PrefsState = { ...prefs };
+    const toasts: string[] = [];
+
+    // 1) Monthly mix (e.g., on Jan 1 -> creates "December Mix", on Feb 1 -> creates "January Mix" & deletes "December Mix").
+    const yearlyList = [...(prefs.yearlyMixes || [])];
+    if (prefs.monthlyMixKey !== prev.key) {
+      const oldName = prefs.monthlyMixName || "";
+      if (
+        oldName &&
+        oldName !== prev.name &&
+        !isYearlyMixName(oldName, yearlyList) &&
+        Object.prototype.hasOwnProperty.call(nextLists, oldName)
+      ) {
+        delete nextLists[oldName];
+        listsChanged = true;
+        if (list === oldName) L(prev.name);
+      }
+      const prevCounts = prefs.monthlyCounts?.[prev.key] || {};
+      const top25Monthly = buildTopIds(prevCounts, 25);
+      if (top25Monthly.length) {
+        nextLists[prev.name] = top25Monthly;
+        listsChanged = true;
+        nextPrefs = {
+          ...nextPrefs,
+          monthlyMixKey: prev.key,
+          monthlyMixName: prev.name,
+        };
+        prefsChanged = true;
+        toasts.push(
+          oldName && oldName !== prev.name
+            ? `Created "${prev.name}" and removed "${oldName}".`
+            : `Created "${prev.name}" (${top25Monthly.length} songs).`,
+        );
+      }
+    }
+
+    // 2) Permanent yearly mix (50 songs, created in December, e.g., "2026 Mix", never deleted).
+    if (now.getMonth() === 11) {
+      const yearStr = String(now.getFullYear());
+      const yearlyName = `${yearStr} Mix`;
+      const existingYearlyLen = (nextLists[yearlyName] || []).length;
+      const desiredYearlyLen = Math.min(50, allowedTracks.length);
+      if (
+        !yearlyList.includes(yearStr) ||
+        !Object.prototype.hasOwnProperty.call(nextLists, yearlyName) ||
+        existingYearlyLen < desiredYearlyLen
+      ) {
+        const yearCounts: Record<string, number> = {};
+        for (const [mk, bucket] of Object.entries(prefs.monthlyCounts || {})) {
+          if (!mk.startsWith(`${yearStr}-`)) continue;
+          for (const [id, n] of Object.entries(bucket)) {
+            yearCounts[id] = (yearCounts[id] || 0) + n;
+          }
+        }
+        const top50Yearly = buildTopIds(yearCounts, 50);
+        if (top50Yearly.length > existingYearlyLen || !yearlyList.includes(yearStr)) {
+          nextLists[yearlyName] = top50Yearly;
+          listsChanged = true;
+          if (!yearlyList.includes(yearStr)) {
+            yearlyList.push(yearStr);
+            nextPrefs = { ...nextPrefs, yearlyMixes: yearlyList };
+            prefsChanged = true;
+          }
+          toasts.push(
+            existingYearlyLen > 0 && existingYearlyLen < top50Yearly.length
+              ? `Updated "${yearlyName}" to ${top50Yearly.length} songs.`
+              : `Created permanent "${yearlyName}" (${top50Yearly.length} songs).`,
+          );
+        }
+      }
+    }
+
+    // 3) Save every "Mixes for you" card as a real playlist (unless user deleted/dismissed it).
+    const dismissed = new Set(prefs.dismissedAutoMixes || []);
+    for (const mix of autoMixCandidates) {
+      if (
+        !dismissed.has(mix.title) &&
+        !Object.prototype.hasOwnProperty.call(nextLists, mix.title) &&
+        mix.items.length > 0
+      ) {
+        nextLists[mix.title] = mix.items.map((x) => x.id);
+        listsChanged = true;
+      }
+    }
+
+    if (listsChanged) patch({ lists: nextLists });
+    if (prefsChanged) remember(nextPrefs);
+    if (toasts.length) M(toasts[toasts.length - 1]);
+  }, [
+    ready,
+    cloud,
+    sessionVerified,
+    tracks,
+    autoMixCandidates,
+    prefs.monthlyMixKey,
+    prefs.yearlyMixes,
+    prefs.dismissedAutoMixes,
+  ]);
+
+  const homeMixes = useMemo(() => {
+    if (tracks.length < 4) return [];
+    const out: {
+      id: string;
+      title: string;
+      subtitle: string;
+      items: Track[];
+      playlistName?: string;
+    }[] = [];
+    const seenTitles = new Set<string>();
+    const allPlaylistNames = Object.keys(s.lists).sort((a, b) => {
+      const rank = (name: string) => {
+        if (isYearlyMixName(name, prefs.yearlyMixes)) return 0;
+        if (prefs.monthlyMixName && name === prefs.monthlyMixName) return 1;
+        return 2;
+      };
+      return rank(a) - rank(b);
+    });
+    for (const name of allPlaylistNames) {
+      const items = resolve(s.lists[name] || []);
+      if (items.length) {
+        seenTitles.add(name);
+        out.push({
+          id: "pl:" + name,
+          title: name,
+          subtitle: isYearlyMixName(name, prefs.yearlyMixes)
+            ? `Yearly Mix • ${items.length} songs`
+            : prefs.monthlyMixName === name
+              ? `Monthly Mix • ${items.length} songs`
+              : `Playlist • ${items.length} ${items.length === 1 ? "song" : "songs"}`,
+          items,
+          playlistName: name,
+        });
+      }
+    }
+    for (const mix of autoMixCandidates) {
+      if (seenTitles.has(mix.title)) continue;
+      if ((prefs.dismissedAutoMixes || []).includes(mix.title)) continue;
+      out.push({
+        ...mix,
+        playlistName: Object.prototype.hasOwnProperty.call(s.lists, mix.title)
+          ? mix.title
+          : undefined,
+      });
+    }
+    return out.slice(0, 12);
+  }, [
+    tracks,
+    s.lists,
+    autoMixCandidates,
+    prefs.yearlyMixes,
+    prefs.monthlyMixName,
+    prefs.dismissedAutoMixes,
+  ]);
 
   function move(i: number, d: number) {
     const ids = rows.map((r) => r.id);
@@ -2472,24 +2904,40 @@ export default function App() {
           ...Object.values(s.lists).flat(),
         ]),
       ]);
+    const veryRecent = new Set(s.history.slice(0, 12));
+    const midRecent = new Set(s.history.slice(12, 35));
+    const lastArtist = (
+      tracks.find((x) => x.id === s.id)?.artist || ""
+    )
+      .trim()
+      .toLowerCase();
     const candidates = tracks.filter(
       (x) => !s.queue.includes(x.id) && x.id !== s.id && allowed(x),
     );
     return candidates
-      .map((x) => ({
-        x,
-        score:
-          Math.random() +
-          [...recent, ...liked, ...liked].reduce(
-            (sum, y, i) =>
-              sum +
-              ((x.artist === y.artist ? 4 : 0) +
-                (x.genre && x.genre === y.genre ? 2 : 0)) /
-                (1 + i / 20),
-            0,
-          ) -
-          (s.history.slice(0, 10).includes(x.id) ? 4 : 0),
-      }))
+      .map((x) => {
+        const count = prefs.counts[x.id] || 0;
+        const isUnheard = count === 0 && !s.history.includes(x.id);
+        const sameAsCurrent =
+          lastArtist &&
+          (x.artist || "").trim().toLowerCase() === lastArtist;
+        return {
+          x,
+          score:
+            Math.random() * 4.5 +
+            (isUnheard ? 2.8 : -Math.min(3.5, Math.log1p(count) * 0.8)) +
+            (sameAsCurrent ? -2.5 : 0) +
+            [...recent, ...liked, ...liked].reduce(
+              (sum, y, i) =>
+                sum +
+                ((x.artist === y.artist ? 2.8 : 0) +
+                  (x.genre && x.genre === y.genre ? 2.0 : 0)) /
+                  (1 + i / 20),
+              0,
+            ) -
+            (veryRecent.has(x.id) ? 14 : midRecent.has(x.id) ? 6.5 : 0),
+        };
+      })
       .sort((a, b) => b.score - a.score)[0]?.x;
   }
   function grip(id: string) {
@@ -3225,9 +3673,41 @@ export default function App() {
                         <button className="pill" onClick={() => go(4)}>
                           History
                         </button>
+                        {speedDialTracks.length > 12 && (
+                          <div className="ytm-carousel-arrows ytm-dial-arrows">
+                            <button
+                              type="button"
+                              className="ytm-carousel-btn"
+                              title="Previous speed dial"
+                              aria-label="Previous speed dial"
+                              onClick={() =>
+                                dialGridRef.current?.scrollBy({
+                                  left: -(dialGridRef.current.clientWidth * 0.9),
+                                  behavior: "smooth",
+                                })
+                              }
+                            >
+                              <ChevronLeft />
+                            </button>
+                            <button
+                              type="button"
+                              className="ytm-carousel-btn"
+                              title="Next speed dial"
+                              aria-label="Next speed dial"
+                              onClick={() =>
+                                dialGridRef.current?.scrollBy({
+                                  left: dialGridRef.current.clientWidth * 0.9,
+                                  behavior: "smooth",
+                                })
+                              }
+                            >
+                              <ChevronRight />
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </div>
-                    <div className="ytm-dial-grid">
+                    <div className="ytm-dial-grid" ref={dialGridRef}>
                       {speedDialTracks.map((x) => (
                         <div className="dial-wrap" key={x.id}>
                           <button
@@ -3568,6 +4048,17 @@ export default function App() {
         {page === 3 && (
           <>
             <div className="playlist-bar">
+              {list && (
+                <button
+                  className="pill"
+                  onClick={() => {
+                    D(40);
+                    L("");
+                  }}
+                >
+                  <ChevronLeft /> All playlists
+                </button>
+              )}
               <button
                 className="pill"
                 onClick={() =>
@@ -3576,53 +4067,6 @@ export default function App() {
               >
                 <Plus /> New playlist
               </button>
-              {playlistNames.map((k) => {
-                const count = resolve(s.lists[k] || []).length;
-                return (
-                  <div
-                    key={k}
-                    className={
-                      "playlist-item " + (list === k ? "selected" : "")
-                    }
-                  >
-                    <button
-                      className={"pill " + (list === k ? "on" : "")}
-                      onClick={() => {
-                        D(40);
-                        L(list === k ? "" : k);
-                      }}
-                    >
-                      {k}
-                      <span className="playlist-count">({count})</span>
-                    </button>
-                    <button
-                      className="playlist-icon-btn"
-                      title={"Rename " + k}
-                      aria-label={"Rename playlist " + k}
-                      onClick={() =>
-                        setModal({
-                          type: "renamePlaylist",
-                          oldName: k,
-                          newName: k,
-                          error: "",
-                        })
-                      }
-                    >
-                      <Pencil />
-                    </button>
-                    <button
-                      className="playlist-icon-btn"
-                      title={"Delete " + k}
-                      aria-label={"Delete playlist " + k}
-                      onClick={() =>
-                        setModal({ type: "deletePlaylist", name: k })
-                      }
-                    >
-                      <Trash2 />
-                    </button>
-                  </div>
-                );
-              })}
             </div>
 
             {!list && playlistNames.length > 0 && (
@@ -3764,31 +4208,35 @@ export default function App() {
                         </button>
                       </>
                     )}
-                    <button
-                      className="ytm-circle-act"
-                      title="Rename"
-                      aria-label="Rename"
-                      onClick={() =>
-                        setModal({
-                          type: "renamePlaylist",
-                          oldName: list,
-                          newName: list,
-                          error: "",
-                        })
-                      }
-                    >
-                      <Pencil />
-                    </button>
-                    <button
-                      className="ytm-circle-act danger"
-                      title="Delete"
-                      aria-label="Delete"
-                      onClick={() =>
-                        setModal({ type: "deletePlaylist", name: list })
-                      }
-                    >
-                      <Trash2 />
-                    </button>
+                    {!isYearlyMixName(list, prefs.yearlyMixes) && (
+                      <>
+                        <button
+                          className="ytm-circle-act"
+                          title="Rename"
+                          aria-label="Rename"
+                          onClick={() =>
+                            setModal({
+                              type: "renamePlaylist",
+                              oldName: list,
+                              newName: list,
+                              error: "",
+                            })
+                          }
+                        >
+                          <Pencil />
+                        </button>
+                        <button
+                          className="ytm-circle-act danger"
+                          title="Delete"
+                          aria-label="Delete"
+                          onClick={() =>
+                            setModal({ type: "deletePlaylist", name: list })
+                          }
+                        >
+                          <Trash2 />
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>
@@ -4240,15 +4688,10 @@ export default function App() {
                         <button
                           type="button"
                           className="ytm-mix-cover"
-                          onClick={() => {
-                            if (mix.playlistName) {
-                              D(40);
-                              L(mix.playlistName);
-                              go(3);
-                            } else {
-                              play(mix.items[0], mix.items, mix.title);
-                            }
-                          }}
+                          aria-label={"Play " + mix.title}
+                          onClick={() =>
+                            play(mix.items[0], mix.items, mix.title)
+                          }
                         >
                           {cardThumbs.length >= 4 ? (
                             <div className="ytm-collage">
@@ -4284,7 +4727,17 @@ export default function App() {
                             <Play fill="currentColor" />
                           </span>
                         </button>
-                        <strong>{mix.title}</strong>
+                        {mix.playlistName ? (
+                          <button
+                            type="button"
+                            className="ytm-mix-title"
+                            onClick={() => go(3, true, mix.playlistName!)}
+                          >
+                            {mix.title}
+                          </button>
+                        ) : (
+                          <strong>{mix.title}</strong>
+                        )}
                         <small>{mix.subtitle}</small>
                       </div>
                     );

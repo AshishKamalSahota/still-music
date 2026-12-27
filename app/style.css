@@ -626,10 +626,13 @@ h3 {
   grid-auto-columns: calc((100% - 80px) / 6);
   gap: 16px;
   overflow-x: auto;
-  scroll-snap-type: x mandatory;
+  overflow-y: hidden;
+  scroll-snap-type: x proximity;
   scroll-behavior: smooth;
   scrollbar-width: none;
   -webkit-overflow-scrolling: touch;
+  touch-action: pan-x pan-y;
+  overscroll-behavior-x: contain;
   padding-bottom: 2px;
 }
 
@@ -1808,18 +1811,34 @@ footer.full {
 }
 
 .ytm-queue-row-more {
-  width: 30px;
-  height: 30px;
+  width: 36px;
+  height: 36px;
   border-radius: 50%;
   color: var(--ytm-muted);
   opacity: 0;
   flex-shrink: 0;
-  transition: opacity 0.12s ease;
+  display: inline-grid;
+  place-items: center;
+  transition: opacity 0.14s ease, background 0.14s ease, color 0.14s ease;
 }
 
 .queue-drag-row:hover .ytm-queue-row-more,
 .queue-drag-row:focus-within .ytm-queue-row-more {
   opacity: 1;
+}
+
+@media (min-width: 681px) {
+  .queue-drag-row .ytm-queue-row-more {
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+  }
+
+  .queue-drag-row:hover .ytm-upnext-dur,
+  .queue-drag-row:focus-within .ytm-upnext-dur {
+    opacity: 0;
+  }
 }
 
 .ytm-queue-row-more:hover {
@@ -2663,7 +2682,7 @@ footer.full .seek {
 }
 .dial-wrap .ytm-dial-card {
   width: 100%;
-  touch-action: pan-y;
+  touch-action: pan-x pan-y;
   user-select: none;
 }
 .dial-more {
@@ -2681,39 +2700,91 @@ footer.full .seek {
   position: fixed;
   inset: 0;
   z-index: 9999;
-  background: #0008;
+  background: rgba(0, 0, 0, 0.6);
   display: grid;
   place-items: center;
 }
+
+.dial-overlay.is-popover {
+  background: transparent;
+  display: block;
+}
+
 .dial-actions {
-  width: min(92vw, 286px);
-  max-height: min(86dvh, 560px);
+  width: 240px;
+  max-height: min(78dvh, 540px);
   overflow-y: auto;
   overflow-x: hidden;
   background: #212121;
-  border: 1px solid #383838;
-  border-radius: 12px;
-  padding: 6px 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 1px;
-  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  padding: 8px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.72);
+  scrollbar-width: thin;
+  animation: ytmPopoverIn 0.12s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.dial-actions.is-popover {
+  position: fixed;
+  z-index: 10000;
+}
+
+@keyframes ytmPopoverIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes ytmSheetIn {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+@media (max-width: 680px) {
+  .dial-overlay {
+    align-items: end;
+    justify-items: stretch;
+  }
+
+  .dial-actions,
+  .dial-actions.is-sheet {
+    width: 100%;
+    max-height: 78dvh;
+    border-radius: 16px 16px 0 0;
+    border-bottom: 0;
+    border-left: 0;
+    border-right: 0;
+    padding: 0 0 max(12px, env(safe-area-inset-bottom));
+    animation: ytmSheetIn 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  }
 }
 
 .dial-header {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
   overflow: hidden;
-  padding: 10px 14px 12px;
-  border-bottom: 1px solid #333333;
-  margin-bottom: 4px;
+  padding: 14px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  margin-bottom: 6px;
 }
 
 .dial-header img {
-  width: 38px;
-  height: 38px;
+  width: 40px;
+  height: 40px;
   border-radius: 4px;
   object-fit: cover;
   flex-shrink: 0;
@@ -2727,7 +2798,8 @@ footer.full .seek {
 
 .dial-header strong {
   color: #ffffff;
-  font-size: 13px;
+  font-size: 14px;
+  font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2743,28 +2815,32 @@ footer.full .seek {
 
 .dial-actions button {
   width: 100%;
+  min-height: 44px;
   display: flex;
   align-items: center;
-  gap: 14px;
-  padding: 10px 16px;
+  gap: 16px;
+  padding: 0 16px;
   text-align: left;
   justify-content: flex-start;
   border-radius: 0;
   background: transparent;
   color: #f1f1f1;
   font-size: 14px;
+  font-weight: 400;
+  line-height: 1.25;
+  flex-shrink: 0;
 }
 
 .dial-actions button svg {
   width: 18px;
   height: 18px;
-  color: var(--ytm-muted);
+  color: #aaaaaa;
   flex-shrink: 0;
 }
 
 .dial-actions button.active,
 .dial-actions button.active svg {
-  color: var(--ytm-blue);
+  color: #ffffff;
 }
 
 .dial-actions button:hover,
@@ -2792,6 +2868,7 @@ footer.full .seek {
   cursor: grabbing;
 }
 .queue-drag-row {
+  position: relative;
   width: 100%;
   min-width: 0;
   display: flex;

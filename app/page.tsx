@@ -54,6 +54,8 @@ import {
   Share2,
   Ban,
   ListPlus,
+  MinusCircle,
+  ListX,
 } from "lucide-react";
 
 type Track = {
@@ -399,7 +401,9 @@ export default function App() {
     dialGridRef = useRef<HTMLDivElement>(null),
     [dialSnapshot, setDialSnapshot] = useState(() => dialScores(emptyPrefs)),
     [prefs, setPrefs] = useState<PrefsState>(emptyPrefs),
-    [menuTrack, setMenuTrack] = useState<Track | null>(null);
+    [menuTrack, setMenuTrack] = useState<Track | null>(null),
+    [menuAnchor, setMenuAnchor] = useState<{ left: number; top: number } | null>(null),
+    [menuFromQueue, setMenuFromQueue] = useState(false);
 
   const audio = useRef<HTMLAudioElement>(null),
     input = useRef<HTMLInputElement>(null),
@@ -2530,7 +2534,6 @@ export default function App() {
     let prefsChanged = false;
     const nextLists: Record<string, string[]> = { ...currentLists };
     let nextPrefs: PrefsState = { ...prefs };
-    const toasts: string[] = [];
 
     // 1) Monthly mix (e.g., on Jan 1 -> creates "December Mix", on Feb 1 -> creates "January Mix" & deletes "December Mix").
     const yearlyList = [...(prefs.yearlyMixes || [])];
@@ -2557,11 +2560,6 @@ export default function App() {
           monthlyMixName: prev.name,
         };
         prefsChanged = true;
-        toasts.push(
-          oldName && oldName !== prev.name
-            ? `Created "${prev.name}" and removed "${oldName}".`
-            : `Created "${prev.name}" (${top25Monthly.length} songs).`,
-        );
       }
     }
 
@@ -2572,7 +2570,6 @@ export default function App() {
       const existingYearlyLen = (nextLists[yearlyName] || []).length;
       const desiredYearlyLen = Math.min(50, allowedTracks.length);
       if (
-        !yearlyList.includes(yearStr) ||
         !Object.prototype.hasOwnProperty.call(nextLists, yearlyName) ||
         existingYearlyLen < desiredYearlyLen
       ) {
@@ -2584,20 +2581,15 @@ export default function App() {
           }
         }
         const top50Yearly = buildTopIds(yearCounts, 50);
-        if (top50Yearly.length > existingYearlyLen || !yearlyList.includes(yearStr)) {
+        if (top50Yearly.length > existingYearlyLen) {
           nextLists[yearlyName] = top50Yearly;
           listsChanged = true;
-          if (!yearlyList.includes(yearStr)) {
-            yearlyList.push(yearStr);
-            nextPrefs = { ...nextPrefs, yearlyMixes: yearlyList };
-            prefsChanged = true;
-          }
-          toasts.push(
-            existingYearlyLen > 0 && existingYearlyLen < top50Yearly.length
-              ? `Updated "${yearlyName}" to ${top50Yearly.length} songs.`
-              : `Created permanent "${yearlyName}" (${top50Yearly.length} songs).`,
-          );
         }
+      }
+      if (!yearlyList.includes(yearStr)) {
+        yearlyList.push(yearStr);
+        nextPrefs = { ...nextPrefs, yearlyMixes: yearlyList };
+        prefsChanged = true;
       }
     }
 
@@ -2616,7 +2608,6 @@ export default function App() {
 
     if (listsChanged) patch({ lists: nextLists });
     if (prefsChanged) remember(nextPrefs);
-    if (toasts.length) M(toasts[toasts.length - 1]);
   }, [
     ready,
     cloud,
@@ -3066,9 +3057,67 @@ export default function App() {
       </button>
     );
   }
-  function openActions(x: Track) {
+  function openActions(
+    x: Track,
+    anchorEl?: HTMLElement | null,
+    fromQueue = false,
+  ) {
     stopHold();
+    setMenuFromQueue(fromQueue);
+    if (anchorEl && typeof window !== "undefined" && window.innerWidth > 680) {
+      const rect = anchorEl.getBoundingClientRect();
+      const menuW = 240;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const estimatedH = Math.min(vh - 24, 548);
+      let left = rect.left - 8 - menuW;
+      if (left < 12) {
+        left = Math.min(vw - menuW - 12, rect.right + 8);
+      }
+      left = Math.max(12, Math.min(left, vw - menuW - 12));
+      let top = rect.top;
+      if (top + estimatedH > vh - 12) {
+        top = Math.max(12, vh - estimatedH - 12);
+      }
+      setMenuAnchor({ left, top });
+    } else {
+      setMenuAnchor(null);
+    }
     setMenuTrack(x);
+  }
+  function closeMenu() {
+    setMenuTrack(null);
+    setMenuAnchor(null);
+    setMenuFromQueue(false);
+  }
+  function removeFromQueue(x: Track) {
+    const idx = s.queue.indexOf(x.id);
+    if (idx < 0) return;
+    const nextQueue = s.queue.filter((id) => id !== x.id);
+    if (x.id === s.id) {
+      const nextId = nextQueue[idx] || nextQueue[idx - 1] || "";
+      const nextTrack = nextId ? tracks.find((tr) => tr.id === nextId) : null;
+      if (nextTrack) {
+        const nextTracks = nextQueue
+          .map((id) => tracks.find((tr) => tr.id === id))
+          .filter(Boolean) as Track[];
+        play(nextTrack, nextTracks, queueSource);
+      } else {
+        resume.current = false;
+        audio.current?.pause();
+        patch({ id: "", queue: nextQueue });
+      }
+    } else {
+      patch({ queue: nextQueue });
+    }
+    M('Removed "' + (x.title || "track") + '" from queue');
+  }
+  function dismissQueue() {
+    resume.current = false;
+    audio.current?.pause();
+    patch({ queue: [], id: "" });
+    setQueueSource("Auto-play mix");
+    M("Queue dismissed");
   }
   function action(
     icon: ReactNode,
@@ -3078,9 +3127,10 @@ export default function App() {
   ) {
     return (
       <button
+        type="button"
         className={active ? "active" : undefined}
         onClick={() => {
-          setMenuTrack(null);
+          closeMenu();
           fn();
         }}
       >
@@ -3181,7 +3231,7 @@ export default function App() {
                         type="button"
                         title="More actions"
                         aria-label={"Song actions for " + (ax.title || "track")}
-                        onClick={() => openActions(ax)}
+                        onClick={(e) => openActions(ax, e.currentTarget, false)}
                       >
                         <MoreVertical />
                       </button>
@@ -3210,36 +3260,51 @@ export default function App() {
     <>
       {menuTrack && (
         <div
-          className="dial-overlay"
-          onClick={() => setMenuTrack(null)}
+          className={"dial-overlay" + (menuAnchor ? " is-popover" : " is-sheet")}
+          onClick={closeMenu}
           onKeyDown={(e) => {
-            if (e.key === "Escape") setMenuTrack(null);
+            if (e.key === "Escape") closeMenu();
           }}
         >
           <section
-            className="dial-actions"
-            role="dialog"
+            className={"dial-actions" + (menuAnchor ? " is-popover" : " is-sheet")}
+            style={
+              menuAnchor
+                ? { left: menuAnchor.left + "px", top: menuAnchor.top + "px" }
+                : undefined
+            }
+            role="menu"
             aria-label="Song actions"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="dial-header">
-              <img
-                src={cover(menuTrack)}
-                referrerPolicy="no-referrer"
-                onError={(e) => {
-                  e.currentTarget.src = "/dusk.jpg";
-                  markBadArt(menuTrack.art);
-                }}
-                alt=""
-              />
-              <div>
-                <strong>{menuTrack.title || "Untitled track"}</strong>
-                <small>{menuTrack.artist || "Unknown artist"}</small>
+            {!menuAnchor && (
+              <div className="dial-header">
+                <img
+                  src={cover(menuTrack)}
+                  referrerPolicy="no-referrer"
+                  onError={(e) => {
+                    e.currentTarget.src = "/dusk.jpg";
+                    markBadArt(menuTrack.art);
+                  }}
+                  alt=""
+                />
+                <div>
+                  <strong>{menuTrack.title || "Untitled track"}</strong>
+                  <small>{menuTrack.artist || "Unknown artist"}</small>
+                </div>
               </div>
-            </div>
+            )}
             {action(<Radio />, "Start mix", () => startMix(menuTrack))}
             {action(<ListStart />, "Play next", () => playNext(menuTrack))}
             {action(<ListEnd />, "Add to queue", () => addToQueue(menuTrack))}
+            {action(
+              <ThumbsUp />,
+              prefs.likes.includes(menuTrack.id)
+                ? "Remove from liked songs"
+                : "Add to liked songs",
+              () => rate(menuTrack.id, "likes"),
+              prefs.likes.includes(menuTrack.id),
+            )}
             {action(<ListPlus />, "Save to playlist", () =>
               setModal({
                 type: "addToPlaylist",
@@ -3248,31 +3313,14 @@ export default function App() {
                 error: "",
               }),
             )}
-            {action(
-              <ThumbsUp />,
-              prefs.likes.includes(menuTrack.id) ? "Undo like" : "Like song",
-              () => rate(menuTrack.id, "likes"),
-              prefs.likes.includes(menuTrack.id),
-            )}
+            {s.queue.includes(menuTrack.id) &&
+              action(<MinusCircle />, "Remove from queue", () =>
+                removeFromQueue(menuTrack),
+              )}
             {action(<Pencil />, "Edit track details", () =>
               openEditModal(menuTrack),
             )}
-            {action(
-              <Pin />,
-              prefs.pins.includes(menuTrack.id)
-                ? "Unpin from Speed Dial"
-                : "Pin to Speed Dial",
-              () =>
-                remember({
-                  ...prefs,
-                  hidden: prefs.hidden.filter((id) => id !== menuTrack.id),
-                  pins: prefs.pins.includes(menuTrack.id)
-                    ? prefs.pins.filter((id) => id !== menuTrack.id)
-                    : [menuTrack.id, ...prefs.pins].slice(0, 6),
-                }),
-              prefs.pins.includes(menuTrack.id),
-            )}
-            {action(<Share2 />, "Share song", async () => {
+            {action(<Share2 />, "Share", async () => {
               const u = new URL(location.href);
               u.searchParams.set("song", menuTrack.title);
               u.hash = "search";
@@ -3291,6 +3339,21 @@ export default function App() {
               }
             })}
             {action(
+              <Pin />,
+              prefs.pins.includes(menuTrack.id)
+                ? "Unpin from speed dial"
+                : "Pin to speed dial",
+              () =>
+                remember({
+                  ...prefs,
+                  hidden: prefs.hidden.filter((id) => id !== menuTrack.id),
+                  pins: prefs.pins.includes(menuTrack.id)
+                    ? prefs.pins.filter((id) => id !== menuTrack.id)
+                    : [menuTrack.id, ...prefs.pins].slice(0, 6),
+                }),
+              prefs.pins.includes(menuTrack.id),
+            )}
+            {action(
               <ThumbsDown />,
               prefs.dislikes.includes(menuTrack.id)
                 ? "Undo dislike"
@@ -3306,13 +3369,8 @@ export default function App() {
               () => rate(menuTrack.id, "avoid"),
               prefs.avoid.includes(menuTrack.id),
             )}
-            <button
-              className="dial-close"
-              autoFocus
-              onClick={() => setMenuTrack(null)}
-            >
-              Close
-            </button>
+            {(menuFromQueue || s.queue.length > 0) &&
+              action(<ListX />, "Dismiss queue", dismissQueue)}
           </section>
         </div>
       )}
@@ -3767,7 +3825,10 @@ export default function App() {
                           <button
                             className="dial-more"
                             aria-label={"Song actions for " + x.title}
-                            onClick={() => openActions(x)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openActions(x, e.currentTarget, false);
+                            }}
                           >
                             <MoreVertical />
                           </button>
@@ -3961,7 +4022,7 @@ export default function App() {
                         <button
                           className="ytm-top-more ytm-top-more-corner"
                           aria-label={"More actions for " + matches[0].title}
-                          onClick={() => openActions(matches[0])}
+                          onClick={(e) => openActions(matches[0], e.currentTarget, false)}
                         >
                           <MoreVertical />
                         </button>
@@ -4626,7 +4687,10 @@ export default function App() {
                             <button
                               title="Rate or manage song"
                               aria-label={"Song actions for " + x.title}
-                              onClick={() => openActions(x)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openActions(x, e.currentTarget, false);
+                              }}
                             >
                               <MoreVertical />
                             </button>
@@ -4976,7 +5040,10 @@ export default function App() {
                                 type="button"
                                 className="ytm-queue-row-more"
                                 aria-label={"Song actions for " + qx.title}
-                                onClick={() => openActions(qx)}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openActions(qx, e.currentTarget, true);
+                                }}
                               >
                                 <MoreVertical />
                               </button>
@@ -5043,7 +5110,7 @@ export default function App() {
                             <button
                               type="button"
                               title="More actions"
-                              onClick={() => openActions(rx)}
+                              onClick={(e) => openActions(rx, e.currentTarget, false)}
                             >
                               <MoreVertical />
                             </button>
@@ -5168,7 +5235,7 @@ export default function App() {
                   type="button"
                   title="More actions"
                   aria-label="More actions"
-                  onClick={() => openActions(t)}
+                  onClick={(e) => openActions(t, e.currentTarget, false)}
                 >
                   <MoreVertical />
                 </button>

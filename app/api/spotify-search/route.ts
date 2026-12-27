@@ -10,7 +10,7 @@ function makeTrackId(artist: string, title: string): string {
 
 async function searchDeezer(q: string) {
   const res = await fetch(
-    `https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=12`,
+    `https://api.deezer.com/search?q=${encodeURIComponent(q)}&limit=15`,
     { cache: "no-store" }
   );
   if (!res.ok) return [];
@@ -23,15 +23,21 @@ async function searchDeezer(q: string) {
       title,
       artist,
       album: t.album?.title || "",
-      art: t.album?.cover_big || t.album?.cover_medium || t.album?.cover || "",
+      art:
+        t.album?.cover_xl ||
+        t.album?.cover_big ||
+        t.album?.cover_medium ||
+        t.album?.cover ||
+        "",
       durationMs: (t.duration || 0) * 1000,
     };
   });
 }
 
-async function searchItunes(q: string) {
+async function searchItunes(q: string, country?: string) {
+  const countryParam = country ? `&country=${encodeURIComponent(country)}` : "";
   const res = await fetch(
-    `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&media=music&entity=song&limit=12`,
+    `https://itunes.apple.com/search?term=${encodeURIComponent(q)}${countryParam}&media=music&entity=song&limit=15`,
     { cache: "no-store" }
   );
   if (!res.ok) return [];
@@ -40,7 +46,7 @@ async function searchItunes(q: string) {
     const title = t.trackName || "Unknown";
     const artist = t.artistName || "Unknown";
     const rawArt = String(t.artworkUrl100 || "");
-    const art = rawArt ? rawArt.replace("100x100bb", "600x600bb") : "";
+    const art = rawArt ? rawArt.replace("100x100bb", "1000x1000bb") : "";
     return {
       trackId: makeTrackId(artist, title),
       title,
@@ -58,9 +64,12 @@ export async function GET(request: Request) {
   if (q.length < 2) return Response.json([]);
 
   try {
-    let items = await searchDeezer(q).catch(() => []);
+    let items = await searchItunes(q, "IN").catch(() => []);
     if (items.length === 0) {
-      items = await searchItunes(q);
+      items = await searchItunes(q).catch(() => []);
+    }
+    if (items.length === 0) {
+      items = await searchDeezer(q).catch(() => []);
     }
     const seen = new Set<string>();
     items = items.filter((item: { trackId: string }) => {

@@ -47,7 +47,9 @@ export function rankSpeedDial<T extends { id: string; artist?: string }>(
 ) {
   const limit = options.limit ?? 27;
   const seed = options.sessionSeed ?? 0;
-  const pins = new Set(controls.pins);
+  const uniquePins = Array.from(new Set(controls.pins));
+  const pinOrder = new Map(uniquePins.map((id, idx) => [id, idx]));
+  const pins = new Set(uniquePins);
   const excluded = new Set([
     ...controls.dislikes,
     ...controls.avoid,
@@ -58,7 +60,9 @@ export function rankSpeedDial<T extends { id: string; artist?: string }>(
     .map((song) => {
       const base = scores.get(song.id) ?? 0;
       const rotation = seed ? seededHash(`${seed}:dial:${song.id}`) * 2.6 : 0;
-      const pinBoost = pins.has(song.id) ? 100000 : 0;
+      const pinIdx = pinOrder.get(song.id);
+      const pinBoost =
+        pinIdx !== undefined ? 100000 + (uniquePins.length - pinIdx) * 100 : 0;
       return { song, score: pinBoost + base + rotation };
     })
     .sort((a, b) => b.score - a.score);

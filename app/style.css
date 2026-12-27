@@ -2680,6 +2680,25 @@ footer.full .seek {
   position: relative;
   min-width: 0;
 }
+.dial-pin {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.72);
+  color: #ffffff;
+  display: inline-grid;
+  place-items: center;
+  backdrop-filter: blur(6px);
+  pointer-events: none;
+  z-index: 2;
+}
+.dial-pin svg {
+  width: 13px;
+  height: 13px;
+}
 .dial-wrap .ytm-dial-card {
   width: 100%;
   touch-action: pan-x pan-y;

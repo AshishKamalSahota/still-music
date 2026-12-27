@@ -1214,8 +1214,33 @@ export default function App() {
     ids.map((id) => tracks.find((x) => x.id === id)).filter(Boolean) as Track[];
 
   function remember(next: typeof prefs) {
+    prefsRef.current = next;
     setPrefs(next);
     localStorage.setItem("still-dial", JSON.stringify(next));
+  }
+
+  function togglePin(track: Track) {
+    const cur = prefsRef.current;
+    const isPinned = cur.pins.includes(track.id);
+    const nextPins = isPinned
+      ? cur.pins.filter((id) => id !== track.id)
+      : [track.id, ...cur.pins.filter((id) => id !== track.id)].slice(0, 12);
+    const next: PrefsState = {
+      ...cur,
+      hidden: isPinned
+        ? cur.hidden
+        : cur.hidden.filter((id) => id !== track.id),
+      pins: nextPins,
+    };
+    remember(next);
+    if (cloudRef.current && sessionVerifiedRef.current && cloudStateReady.current) {
+      void pushCloudState(false, undefined, undefined, next);
+    }
+    M(
+      isPinned
+        ? 'Unpinned "' + (track.title || "track") + '" from Speed dial'
+        : 'Pinned "' + (track.title || "track") + '" to Speed dial',
+    );
   }
 
   function rate(id: string, kind: "likes" | "dislikes" | "avoid") {
@@ -3343,14 +3368,7 @@ export default function App() {
               prefs.pins.includes(menuTrack.id)
                 ? "Unpin from speed dial"
                 : "Pin to speed dial",
-              () =>
-                remember({
-                  ...prefs,
-                  hidden: prefs.hidden.filter((id) => id !== menuTrack.id),
-                  pins: prefs.pins.includes(menuTrack.id)
-                    ? prefs.pins.filter((id) => id !== menuTrack.id)
-                    : [menuTrack.id, ...prefs.pins].slice(0, 6),
-                }),
+              () => togglePin(menuTrack),
               prefs.pins.includes(menuTrack.id),
             )}
             {action(
@@ -3815,6 +3833,15 @@ export default function App() {
                               alt=""
                             />
                             <span className="ytm-dial-scrim" />
+                            {prefs.pins.includes(x.id) && (
+                              <span
+                                className="dial-pin"
+                                title="Pinned to Speed dial"
+                                aria-label="Pinned"
+                              >
+                                <Pin />
+                              </span>
+                            )}
                             <span className="ytm-dial-title">
                               {x.title || "Untitled track"}
                             </span>

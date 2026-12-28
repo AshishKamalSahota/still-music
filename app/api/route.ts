@@ -3,7 +3,7 @@ import { runDriveScanOnce } from "../driveScan";
 import { after } from "next/server";
 export const maxDuration = 90;
 import { cookies } from "next/headers";
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { drive } from "../storage";
 const env = process.env;
 const fail = (message: string, status = 400) =>
@@ -22,6 +22,9 @@ const refreshLocks = new Map<
 >();
 const knownTracks = new Map<string, number>();
 const artCache = new Map<string, { art: string; exp: number }>();
+let directArtCache = new Map<string, string>();
+let directArtExp = 0;
+const directArtTtlMs = 120_000;
 const artCacheControl =
   "private, max-age=604800, stale-while-revalidate=2592000";
 const trackSummaryCols =
@@ -217,10 +220,47 @@ async function isOwnerToken(
   return userRes.data.user?.id === env.OWNER_ID;
 }
 
-function toTrackSummary(row: Record<string, unknown>) {
+async function loadDirectArtMap(
+  db: SupabaseClient,
+): Promise<Map<string, string>> {
+  if (directArtExp > Date.now()) return directArtCache;
+  try {
+    const next = new Map<string, string>();
+    for (let start = 0; ; start += 500) {
+      const { data, error } = await db
+        .from("tracks")
+        .select("id,art")
+        .ilike("art", "https://%")
+        .order("id")
+        .range(start, start + 499);
+      if (error || !Array.isArray(data)) return directArtCache;
+      for (const row of data) {
+        const id = String((row as Record<string, unknown>).id || "");
+        const art =
+          typeof (row as Record<string, unknown>).art === "string"
+            ? String((row as Record<string, unknown>).art).trim()
+            : "";
+        if (id && /^https:\/\/.+/i.test(art)) next.set(id, art);
+      }
+      if (data.length < 500) break;
+    }
+    directArtCache = next;
+    directArtExp = Date.now() + directArtTtlMs;
+    return directArtCache;
+  } catch {
+    return directArtCache;
+  }
+}
+
+function toTrackSummary(
+  row: Record<string, unknown>,
+  directArtMap?: Map<string, string>,
+) {
+  const id = String(row.id);
+  const direct = directArtMap?.get(id);
   return {
     ...row,
-    art: "/api?art=" + encodeURIComponent(String(row.id)),
+    art: direct || "/api?art=" + encodeURIComponent(id),
   };
 }
 
@@ -333,7 +373,7 @@ async function handle(r: Request) {
         { headers: { "Cache-Control": "private, no-store" } },
       );
     }
-    const [tracksRes, stateRes] = await Promise.all([
+    const [tracksRes, stateRes, directArtMap] = await Promise.all([
       db
         .from("tracks")
         .select(trackSummaryCols)
@@ -345,6 +385,7 @@ async function handle(r: Request) {
         .select(userStateCols)
         .eq("user_id", env.OWNER_ID)
         .maybeSingle(),
+      loadDirectArtMap(db),
     ]);
     if (tracksRes.error) return fail("Library unavailable", 503);
     const rows = tracksRes.data || [];
@@ -353,7 +394,7 @@ async function handle(r: Request) {
       {
         signedIn: true,
         tracks: rows.map((row) =>
-          toTrackSummary(row as Record<string, unknown>),
+          toTrackSummary(row as Record<string, unknown>, directArtMap),
         ),
         userState: stateRes.error ? null : stateRes.data || null,
       },
@@ -467,7 +508,13 @@ async function handle(r: Request) {
       ? await db.from("tracks").update(editFields).eq("id", b.id)
       : await db.from("requests").insert({ title, artist, album, source });
     if (p.has("edit") && !error && b.id) {
-      artCache.delete(String(b.id));
+      const editId = String(b.id);
+      artCache.delete(editId);
+      if (b.clearArt === true) directArtCache.delete(editId);
+      else if (rawArt) {
+        if (/^https:\/\/.+/i.test(rawArt)) directArtCache.set(editId, rawArt);
+        else directArtCache.delete(editId);
+      }
     }
     return error
       ? fail(error.code === "23505" ? "Already requested" : "Save failed")
@@ -617,17 +664,22 @@ async function handle(r: Request) {
           headers: { "Cache-Control": "private, no-store" },
         });
   }
-  const { data, error } = await db
-    .from("tracks")
-    .select(trackSummaryCols)
-    .order("created_at", { ascending: false })
-    .order("id")
-    .range(offset, offset + pageSize - 1);
+  const [{ data, error }, directArtMap] = await Promise.all([
+    db
+      .from("tracks")
+      .select(trackSummaryCols)
+      .order("created_at", { ascending: false })
+      .order("id")
+      .range(offset, offset + pageSize - 1),
+    loadDirectArtMap(db),
+  ]);
   if (error) return fail("Library unavailable", 503);
   const rows = data || [];
   rememberTrackIds(rows.map((x) => String(x.id)));
   return Response.json(
-    rows.map((row) => toTrackSummary(row as Record<string, unknown>)),
+    rows.map((row) =>
+      toTrackSummary(row as Record<string, unknown>, directArtMap),
+    ),
     { headers: { "Cache-Control": "private, no-store" } },
   );
 }

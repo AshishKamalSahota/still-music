@@ -2585,15 +2585,9 @@ export default function App() {
     }
     setAddStatus((cur) => ({ ...cur, [id]: "updating" }));
     try {
-      const bustedArt = libTrack.id.startsWith("local:")
-        ? newArt
-        : "/api?art=" +
-          encodeURIComponent(libTrack.id) +
-          "&v=" +
-          Date.now();
       const updatedRow: Track = {
         ...libTrack,
-        art: bustedArt,
+        art: newArt,
       };
       if (libTrack.id.startsWith("local:")) {
         await set("track:" + libTrack.id, updatedRow);
@@ -2617,7 +2611,6 @@ export default function App() {
           set("cloud:tracks", next).catch(() => {});
           return next;
         });
-        fetch(bustedArt, { cache: "reload" }).catch(() => {});
       }
       setBadArt((old) => {
         const next = { ...old };
@@ -2626,8 +2619,8 @@ export default function App() {
           delete next[libTrack.art];
           changed = true;
         }
-        if (next[bustedArt]) {
-          delete next[bustedArt];
+        if (next[newArt]) {
+          delete next[newArt];
           changed = true;
         }
         return changed ? next : old;

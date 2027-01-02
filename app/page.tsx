@@ -488,7 +488,11 @@ export default function App() {
         ? showLocal
           ? [...localTracks, ...cloudTracks]
           : cloudTracks
-        : localTracks,
+        : showLocal
+          ? [...localTracks, ...cloudTracks]
+          : cloudTracks.length
+            ? cloudTracks
+            : localTracks,
     [cloud, showLocal, localTracks, cloudTracks],
   );
   tracksRef.current = tracks;
@@ -1160,10 +1164,10 @@ export default function App() {
               !id.startsWith("local:") &&
               guestPlayedRef.current.size >= GUEST_SONG_LIMIT
             ) {
+              go(6);
               M(
                 "You've used your 2 free songs. Sign in under Settings to keep listening.",
               );
-              location.hash = "#settings";
             } else {
               M("Cannot play this file. Check format or Drive access.");
             }
@@ -1201,10 +1205,10 @@ export default function App() {
     if (!cloud && !x.id.startsWith("local:")) {
       const played = guestPlayedRef.current;
       if (!played.has(x.id) && played.size >= GUEST_SONG_LIMIT) {
+        go(6);
         M(
           "You've used your 2 free songs. Sign in under Settings to keep listening.",
         );
-        location.hash = "#settings";
         return;
       }
       played.add(x.id);
@@ -1651,7 +1655,7 @@ export default function App() {
 
   useEffect(() => {
     if (!s.shuffle) plannedQueue.current = null;
-    if (!playing || buffering) {
+    if (!cloud || !playing || buffering) {
       preloadRun.current?.abort.abort();
       preloadRun.current = null;
       return;
@@ -4172,7 +4176,11 @@ export default function App() {
         </div>
 
         <small className="ytm-side-status">
-          {cloud ? "●  Cloud signed in" : "●  On this device"}
+          {cloud
+            ? "●  Cloud signed in"
+            : cloudTracks.length
+              ? `●  Guest preview (${Math.max(0, GUEST_SONG_LIMIT - guestPlayedRef.current.size)}/${GUEST_SONG_LIMIT} left)`
+              : "●  On this device"}
         </small>
       </aside>
 

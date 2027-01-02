@@ -2640,27 +2640,54 @@ export default function App() {
     query: string,
     signal?: AbortSignal,
   ): Promise<Track[]> {
+    let anyOk = false;
+    let lastError: string | null = null;
+
+    // 1. iTunes India (direct from browser, 1000x1000bb artwork)
     try {
-      let rows = await searchItunesDirect(query, "IN", signal);
-      if (rows.length === 0) {
-        rows = await searchItunesDirect(query, undefined, signal);
-      }
-      if (rows.length > 0) return rows;
+      const inRows = await searchItunesDirect(query, "IN", signal);
+      anyOk = true;
+      if (inRows.length > 0) return inRows;
     } catch (e) {
       if ((e as { name?: string })?.name === "AbortError") throw e;
+      lastError = (e as Error)?.message || "iTunes search unavailable";
     }
-    const res = await fetch(
-      "/api/spotify-search?q=" + encodeURIComponent(query),
-      { cache: "no-store", signal },
-    );
-    const data = await res.json().catch(() => null);
-    if (!res.ok) {
-      throw new Error(
-        (data && typeof data.error === "string" && data.error) ||
-          "Spotify search unavailable",
+
+    // 2. JioSaavn (via Worker proxy since JioSaavn has no CORS headers)
+    try {
+      const res = await fetch(
+        "/api/spotify-search?q=" +
+          encodeURIComponent(query) +
+          "&source=jiosaavn",
+        { cache: "no-store", signal },
       );
+      const data = await res.json().catch(() => null);
+      if (res.ok) {
+        anyOk = true;
+        const saavnRows = mapSpotifyItems(data);
+        if (saavnRows.length > 0) return saavnRows;
+      } else if (data && typeof data.error === "string") {
+        lastError = data.error;
+      }
+    } catch (e) {
+      if ((e as { name?: string })?.name === "AbortError") throw e;
+      lastError = (e as Error)?.message || "JioSaavn search unavailable";
     }
-    return mapSpotifyItems(data);
+
+    // 3. iTunes Global (direct from browser)
+    try {
+      const globalRows = await searchItunesDirect(query, undefined, signal);
+      anyOk = true;
+      if (globalRows.length > 0) return globalRows;
+    } catch (e) {
+      if ((e as { name?: string })?.name === "AbortError") throw e;
+      lastError = (e as Error)?.message || "iTunes search unavailable";
+    }
+
+    if (!anyOk && lastError) {
+      throw new Error(lastError);
+    }
+    return [];
   }
 
   function searchSpotifyNow() {

@@ -197,44 +197,54 @@ async function searchDeezer(
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const q = (searchParams.get("q") || "").trim().slice(0, 160);
+  const source = (searchParams.get("source") || "").trim().toLowerCase();
   if (q.length < 2) return Response.json([]);
 
   try {
     let anyUpstreamOk = false;
     let items: SearchResultItem[] = [];
 
-    const inRes = await searchItunes(q, "IN").catch(() => ({
-      ok: false,
-      items: [] as SearchResultItem[],
-    }));
-    if (inRes.ok) anyUpstreamOk = true;
-    items = inRes.items;
-
-    if (items.length === 0) {
-      const globalRes = await searchItunes(q).catch(() => ({
-        ok: false,
-        items: [] as SearchResultItem[],
-      }));
-      if (globalRes.ok) anyUpstreamOk = true;
-      items = globalRes.items;
-    }
-
-    if (items.length === 0) {
+    if (source === "jiosaavn") {
       const saavnRes = await searchJioSaavn(q).catch(() => ({
         ok: false,
         items: [] as SearchResultItem[],
       }));
       if (saavnRes.ok) anyUpstreamOk = true;
       items = saavnRes.items;
-    }
-
-    if (items.length === 0) {
-      const deezerRes = await searchDeezer(q).catch(() => ({
+    } else {
+      const inRes = await searchItunes(q, "IN").catch(() => ({
         ok: false,
         items: [] as SearchResultItem[],
       }));
-      if (deezerRes.ok) anyUpstreamOk = true;
-      items = deezerRes.items;
+      if (inRes.ok) anyUpstreamOk = true;
+      items = inRes.items;
+
+      if (items.length === 0) {
+        const saavnRes = await searchJioSaavn(q).catch(() => ({
+          ok: false,
+          items: [] as SearchResultItem[],
+        }));
+        if (saavnRes.ok) anyUpstreamOk = true;
+        items = saavnRes.items;
+      }
+
+      if (items.length === 0) {
+        const globalRes = await searchItunes(q).catch(() => ({
+          ok: false,
+          items: [] as SearchResultItem[],
+        }));
+        if (globalRes.ok) anyUpstreamOk = true;
+        items = globalRes.items;
+      }
+
+      if (items.length === 0) {
+        const deezerRes = await searchDeezer(q).catch(() => ({
+          ok: false,
+          items: [] as SearchResultItem[],
+        }));
+        if (deezerRes.ok) anyUpstreamOk = true;
+        items = deezerRes.items;
+      }
     }
 
     if (items.length === 0 && !anyUpstreamOk) {

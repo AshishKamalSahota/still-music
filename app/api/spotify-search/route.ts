@@ -65,11 +65,11 @@ async function searchItunes(
   return { ok: true, items };
 }
 
-async function searchJioSaavn(
+async function searchJioSaavnAutocomplete(
   q: string,
 ): Promise<{ ok: boolean; items: SearchResultItem[] }> {
   const res = await fetch(
-    `https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(q)}&p=1&n=15`,
+    `https://www.jiosaavn.com/api.php?__call=autocomplete.get&_format=json&_marker=0&ctx=web6dot0&query=${encodeURIComponent(q)}`,
     {
       cache: "no-store",
       headers: {
@@ -80,17 +80,12 @@ async function searchJioSaavn(
     },
   );
   if (!res.ok) return { ok: false, items: [] };
-  const data = (await res.json()) as { results?: any[] };
-  const items = (data.results || []).map((t: any) => {
+  const data = (await res.json()) as { songs?: { data?: any[] } };
+  const items = (data.songs?.data || []).map((t: any) => {
     const title = decodeHtml(String(t.title || "Unknown"));
-    const primaryArtists = Array.isArray(t.more_info?.artistMap?.primary_artists)
-      ? t.more_info.artistMap.primary_artists
-          .map((a: any) => decodeHtml(String(a?.name || "")))
-          .filter(Boolean)
-      : [];
-    const subtitleArtist = decodeHtml(String(t.subtitle || "")).split(" - ")[0];
-    const artist =
-      primaryArtists.join(", ") || subtitleArtist.trim() || "Unknown";
+    const primary = decodeHtml(String(t.more_info?.primary_artists || ""));
+    const descArtist = decodeHtml(String(t.description || "")).split(" · ")[0];
+    const artist = primary || descArtist.trim() || "Unknown";
     const rawImg = String(t.image || "");
     const art = rawImg
       ? rawImg.replace(/-\d+x\d+\.(jpg|jpeg|png|webp)$/i, "-500x500.$1")
@@ -99,12 +94,71 @@ async function searchJioSaavn(
       trackId: makeTrackId(artist, title),
       title,
       artist,
-      album: decodeHtml(String(t.more_info?.album || "")),
+      album: decodeHtml(String(t.album || "")),
       art,
-      durationMs: Number(t.more_info?.duration || 0) * 1000,
+      durationMs: 0,
     };
   });
   return { ok: true, items };
+}
+
+async function searchJioSaavn(
+  q: string,
+): Promise<{ ok: boolean; items: SearchResultItem[] }> {
+  const [autoRes, listRes] = await Promise.all([
+    searchJioSaavnAutocomplete(q).catch(() => ({
+      ok: false,
+      items: [] as SearchResultItem[],
+    })),
+    fetch(
+      `https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(q)}&p=1&n=15`,
+      {
+        cache: "no-store",
+        headers: {
+          "User-Agent": BROWSER_UA,
+          Accept: "application/json, text/plain, */*",
+        },
+        signal: AbortSignal.timeout(7000),
+      },
+    )
+      .then(async (res) => {
+        if (!res.ok) return { ok: false, items: [] as SearchResultItem[] };
+        const data = (await res.json()) as { results?: any[] };
+        const items = (data.results || []).map((t: any) => {
+          const title = decodeHtml(String(t.title || "Unknown"));
+          const primaryArtists = Array.isArray(
+            t.more_info?.artistMap?.primary_artists,
+          )
+            ? t.more_info.artistMap.primary_artists
+                .map((a: any) => decodeHtml(String(a?.name || "")))
+                .filter(Boolean)
+            : [];
+          const subtitleArtist = decodeHtml(String(t.subtitle || "")).split(
+            " - ",
+          )[0];
+          const artist =
+            primaryArtists.join(", ") || subtitleArtist.trim() || "Unknown";
+          const rawImg = String(t.image || "");
+          const art = rawImg
+            ? rawImg.replace(/-\d+x\d+\.(jpg|jpeg|png|webp)$/i, "-500x500.$1")
+            : "";
+          return {
+            trackId: makeTrackId(artist, title),
+            title,
+            artist,
+            album: decodeHtml(String(t.more_info?.album || "")),
+            art,
+            durationMs: Number(t.more_info?.duration || 0) * 1000,
+          };
+        });
+        return { ok: true, items };
+      })
+      .catch(() => ({ ok: false, items: [] as SearchResultItem[] })),
+  ]);
+  return {
+    ok: autoRes.ok || listRes.ok,
+    items: [...autoRes.items, ...listRes.items],
+  };
 }
 
 async function searchDeezer(

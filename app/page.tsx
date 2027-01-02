@@ -2563,22 +2563,110 @@ export default function App() {
       .filter((t) => !!t.id);
   }
 
+  async function makeClientTrackId(
+    artist: string,
+    title: string,
+  ): Promise<string> {
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle) return "";
+    const bytes = new TextEncoder().encode(
+      `${artist.toLowerCase().trim()}|${title.toLowerCase().trim()}`,
+    );
+    const digest = await subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("")
+      .slice(0, 22);
+  }
+
+  async function searchItunesDirect(
+    query: string,
+    country: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<Track[]> {
+    if (!globalThis.crypto?.subtle) return [];
+    const countryParam = country ? `&country=${encodeURIComponent(country)}` : "";
+    const localAc = new AbortController();
+    const onParentAbort = () => localAc.abort();
+    if (signal?.aborted) localAc.abort();
+    else signal?.addEventListener("abort", onParentAbort, { once: true });
+    const timeoutId = setTimeout(() => localAc.abort(), 6000);
+    let res: Response;
+    try {
+      res = await fetch(
+        `https://itunes.apple.com/search?term=${encodeURIComponent(query)}${countryParam}&media=music&entity=song&limit=15`,
+        { signal: localAc.signal },
+      );
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      throw new Error("iTunes search timed out");
+    } finally {
+      clearTimeout(timeoutId);
+      signal?.removeEventListener("abort", onParentAbort);
+    }
+    if (!res.ok) throw new Error("iTunes search unavailable");
+    const data = (await res.json()) as { results?: Record<string, unknown>[] };
+    const results = Array.isArray(data?.results) ? data.results : [];
+    const mapped = await Promise.all(
+      results.map(async (t) => {
+        const title = String(t.trackName || "Unknown").trim();
+        const artist = String(t.artistName || "Unknown").trim();
+        const id = await makeClientTrackId(artist, title);
+        const rawArt = String(t.artworkUrl100 || "");
+        const art = rawArt
+          ? rawArt.replace("100x100bb", "1000x1000bb")
+          : undefined;
+        const durationMs = Number(t.trackTimeMillis || 0);
+        return {
+          id,
+          title,
+          artist,
+          album: String(t.collectionName || ""),
+          art,
+          duration: durationMs > 0 ? Math.round(durationMs / 1000) : undefined,
+          source: "spotify:" + id,
+        } as Track;
+      }),
+    );
+    const seen = new Set<string>();
+    return mapped.filter((t) => {
+      if (!t.id || seen.has(t.id)) return false;
+      seen.add(t.id);
+      return true;
+    });
+  }
+
+  async function fetchSpotifyTracks(
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<Track[]> {
+    try {
+      let rows = await searchItunesDirect(query, "IN", signal);
+      if (rows.length === 0) {
+        rows = await searchItunesDirect(query, undefined, signal);
+      }
+      if (rows.length > 0) return rows;
+    } catch (e) {
+      if ((e as { name?: string })?.name === "AbortError") throw e;
+    }
+    const res = await fetch(
+      "/api/spotify-search?q=" + encodeURIComponent(query),
+      { cache: "no-store", signal },
+    );
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      throw new Error(
+        (data && typeof data.error === "string" && data.error) ||
+          "Spotify search unavailable",
+      );
+    }
+    return mapSpotifyItems(data);
+  }
+
   function searchSpotifyNow() {
     if (trimmedQ.length < 2 || searching) return;
     setSearching(true);
-    fetch("/api/spotify-search?q=" + encodeURIComponent(q.trim()), {
-      cache: "no-store",
-    })
-      .then(async (res) => {
-        const data = await res.json().catch(() => null);
-        if (!res.ok) {
-          throw new Error(
-            (data && typeof data.error === "string" && data.error) ||
-              "Spotify search unavailable",
-          );
-        }
-        return mapSpotifyItems(data);
-      })
+    fetchSpotifyTracks(q.trim())
       .then((rows) => {
         E(rows);
         M("");
@@ -2808,20 +2896,7 @@ export default function App() {
     const ac = new AbortController();
     const timer = setTimeout(() => {
       setSearching(true);
-      fetch("/api/spotify-search?q=" + encodeURIComponent(q.trim()), {
-        cache: "no-store",
-        signal: ac.signal,
-      })
-        .then(async (res) => {
-          const data = await res.json().catch(() => null);
-          if (!res.ok) {
-            throw new Error(
-              (data && typeof data.error === "string" && data.error) ||
-                "Spotify search unavailable",
-            );
-          }
-          return mapSpotifyItems(data);
-        })
+      fetchSpotifyTracks(q.trim(), ac.signal)
         .then((rows) => {
           if (active) {
             E(rows);

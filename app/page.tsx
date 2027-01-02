@@ -151,6 +151,13 @@ const sortOptions = [
   { value: "title", label: "Title" },
 ] as const;
 const allowedExts = new Set(["mp3", "wav", "m4a", "aac", "flac"]);
+const isCleanGenre = (g?: string) => {
+  const s = (g || "").trim().toLowerCase();
+  return Boolean(
+    s && s !== "null" && s !== "undefined" && s !== "none" && s !== "n/a" && s !== "unknown",
+  );
+};
+const isHomeHiddenArtist = (tr: Track) => /\bgauntlet\b/i.test(tr.artist || "");
 const MAX_TRACK_BLOB_BYTES = 80 * 1024 * 1024;
 const MAX_AUDIO_CACHE_TRACKS = 12;
 const MAX_AUDIO_CACHE_BYTES = 220 * 1024 * 1024;
@@ -984,9 +991,6 @@ export default function App() {
         lastCloudUpdatedAt.current = "";
         localStorage.removeItem("still:signedIn");
         del("cloud:tracks").catch(() => {});
-        const loadedState = readState(false);
-        if (loadedState.volume > 0) lastVol.current = loadedState.volume;
-        restoredPos.current = Number(localStorage.getItem(posKey(false)) || 0);
         C(false);
         const publicRows = [...(initRes.tracks || [])];
         if (publicRows.length === 500) {
@@ -999,7 +1003,26 @@ export default function App() {
         guestPlayedRef.current = new Set(initRes.guestPlayedIds || []);
         setCloudTracks(publicRows);
         setSessionVerified(false);
-        S(loadedState);
+        if (publicRows.length > 0) {
+          const savedPrefs = safeJson<Partial<AppState>>(
+            localStorage.getItem("still:prefs"),
+          );
+          const guestVol =
+            typeof savedPrefs?.volume === "number" &&
+            Number.isFinite(savedPrefs.volume)
+              ? Math.min(1, Math.max(0, savedPrefs.volume))
+              : 0.8;
+          lastVol.current = guestVol || 0.8;
+          restoredPos.current = 0;
+          setPrefs(emptyPrefs);
+          setDialSnapshot({});
+          S({ ...initial, volume: guestVol });
+        } else {
+          const loadedState = readState(false);
+          if (loadedState.volume > 0) lastVol.current = loadedState.volume;
+          restoredPos.current = Number(localStorage.getItem(posKey(false)) || 0);
+          S(loadedState);
+        }
       }
     } catch (e) {
       if (!optimisticApplied) {
@@ -1016,7 +1039,9 @@ export default function App() {
     if (!window.location.hash) {
       history.replaceState(null, "", "#" + slugs[startPage]);
     }
-    S(readState(false));
+    if (localStorage.getItem("still:signedIn") === "1") {
+      S(readState(false));
+    }
     load();
     navigator.serviceWorker?.register("/sw.js");
   }, []);
@@ -1024,7 +1049,9 @@ export default function App() {
   useEffect(() => {
     if (s.volume > 0) lastVol.current = s.volume;
     if (ready) {
-      localStorage.setItem(cloud ? "still:cloud" : "still", JSON.stringify(s));
+      if (cloud || cloudTracks.length === 0) {
+        localStorage.setItem(cloud ? "still:cloud" : "still", JSON.stringify(s));
+      }
       localStorage.setItem(
         "still:prefs",
         JSON.stringify({
@@ -1036,7 +1063,7 @@ export default function App() {
       );
     }
     if (audio.current) audio.current.volume = s.volume;
-  }, [s, ready, cloud]);
+  }, [s, ready, cloud, cloudTracks.length]);
 
   useEffect(() => {
     if (!cloud || !sessionVerified || !cloudStateReady.current) return;
@@ -1300,7 +1327,9 @@ export default function App() {
   function remember(next: typeof prefs) {
     prefsRef.current = next;
     setPrefs(next);
-    localStorage.setItem("still-dial", JSON.stringify(next));
+    if (cloud || cloudTracks.length === 0) {
+      localStorage.setItem("still-dial", JSON.stringify(next));
+    }
   }
 
   function togglePin(track: Track) {
@@ -1481,7 +1510,7 @@ export default function App() {
       const genreCounts = new Map<string, number>();
       for (const item of diversified) {
         const g = (item.genre || "").trim();
-        if (g) genreCounts.set(g, (genreCounts.get(g) || 0) + 1);
+        if (isCleanGenre(g)) genreCounts.set(g, (genreCounts.get(g) || 0) + 1);
       }
       const topGenres = Array.from(genreCounts.entries())
         .sort((a, b) => b[1] - a[1])
@@ -2786,10 +2815,12 @@ export default function App() {
   }, [page, cloud]);
 
   // Mood / Genre filter chips derived from actual library metadata
+  const isGuestPublic = !cloud && cloudTracks.length > 0;
   const genreCounts = new Map<string, number>();
   for (const item of tracks) {
+    if (isHomeHiddenArtist(item)) continue;
     const g = item.genre?.trim();
-    if (g) genreCounts.set(g, (genreCounts.get(g) || 0) + 1);
+    if (isCleanGenre(g)) genreCounts.set(g!, (genreCounts.get(g!) || 0) + 1);
   }
   const topGenres = Array.from(genreCounts.entries())
     .sort((a, b) => b[1] - a[1])
@@ -2802,10 +2833,12 @@ export default function App() {
     if (hold.current) clearTimeout(hold.current);
   };
   useEffect(() => {
-    const saved = safeJson<typeof prefs>(localStorage.getItem("still-dial"));
-    if (saved) {
-      setPrefs((current) => ({ ...current, ...saved }));
-      setDialSnapshot(dialScores({ ...emptyPrefs, ...saved }));
+    if (localStorage.getItem("still:signedIn") === "1") {
+      const saved = safeJson<typeof prefs>(localStorage.getItem("still-dial"));
+      if (saved) {
+        setPrefs((current) => ({ ...current, ...saved }));
+        setDialSnapshot(dialScores({ ...emptyPrefs, ...saved }));
+      }
     }
     const query = new URLSearchParams(location.search).get("song");
     if (query) {
@@ -2829,10 +2862,43 @@ export default function App() {
         .map((part) => part.trim())
         .filter((part) => part.length >= 3);
 
+    const homePool = tracks.filter((x) => !isHomeHiddenArtist(x));
+
+    // Guests get a purely random Home feed (zero personalization from owner preferences).
+    if (!cloud && cloudTracks.length > 0) {
+      const shuffled = homePool
+        .map((x) => ({ x, score: hashScore(`${sessionSeed}:guest:${x.id}`) }))
+        .sort((a, b) => b.score - a.score);
+      const diversified: Track[] = [];
+      const recentArtists: string[] = [];
+      const waiting = [...shuffled];
+      while (waiting.length) {
+        let pickIdx = 0;
+        if (recentArtists.length > 0 && waiting.length > 1) {
+          const alt = waiting.findIndex(
+            (entry, i) =>
+              i <= 12 &&
+              !recentArtists.includes(
+                (entry.x.artist || "").trim().toLowerCase(),
+              ),
+          );
+          if (alt > 0) pickIdx = alt;
+        }
+        const [picked] = waiting.splice(pickIdx, 1);
+        diversified.push(picked.x);
+        recentArtists.push((picked.x.artist || "").trim().toLowerCase());
+        if (recentArtists.length > 4) recentArtists.shift();
+      }
+      return {
+        speedDialTracks: diversified.slice(0, 27),
+        quickPicks: diversified.slice(27),
+      };
+    }
+
     // Build taste profile from liked/pinned/frequently played tracks.
     const tasteArtists = new Set<string>();
     const tasteGenres = new Set<string>();
-    for (const x of tracks) {
+    for (const x of homePool) {
       if (
         prefs.likes.includes(x.id) ||
         prefs.pins.includes(x.id) ||
@@ -2840,13 +2906,13 @@ export default function App() {
       ) {
         for (const a of splitArtists(x.artist)) tasteArtists.add(a);
         const g = (x.genre || "").trim().toLowerCase();
-        if (g) tasteGenres.add(g);
+        if (isCleanGenre(g)) tasteGenres.add(g);
       }
     }
 
     const veryRecent = new Set(s.history.slice(0, 10));
     const midRecent = new Set(s.history.slice(10, 30));
-    const scored = tracks
+    const scored = homePool
       .filter(allowed)
       .map((x) => {
         const count = prefs.counts[x.id] || 0;
@@ -2872,7 +2938,7 @@ export default function App() {
     // Interleave familiar favorites + fresh discovery (~60/40) with artist diversity.
     const familiar = scored.filter((e) => e.isFamiliar);
     const fresh = scored.filter((e) => !e.isFamiliar);
-    const speedDialTracks = rankSpeedDial(tracks, dialSnapshot, prefs, {
+    const speedDialTracks = rankSpeedDial(homePool, dialSnapshot, prefs, {
       sessionSeed,
       limit: 27,
     });
@@ -2919,9 +2985,10 @@ export default function App() {
       speedDialTracks,
       quickPicks: quickPicks.length >= 4 ? quickPicks : fallback,
     };
-  }, [tracks, prefs, s.history, dialSnapshot, sessionSeed]);
+  }, [tracks, cloud, cloudTracks.length, prefs, s.history, dialSnapshot, sessionSeed]);
   const listen = useRef({ id: "", pos: 0, seconds: 0, counted: false });
   function recordListen(a: HTMLAudioElement) {
+    if (!cloud && cloudTracks.length > 0) return;
     if (!s.id || a.paused || a.seeking) return;
     if (listen.current.id !== s.id)
       listen.current = { id: s.id, pos: 0, seconds: 0, counted: false };
@@ -2952,7 +3019,7 @@ export default function App() {
   const homeFilteredTracks =
     chip === "All"
       ? quickPicks
-      : chip === "Recently played"
+      : chip === "Recently played" && !isGuestPublic
         ? resolve(s.history)
         : quickPicks.filter(
             (x) => (x.genre || "").trim().toLowerCase() === chip.toLowerCase(),
@@ -2962,9 +3029,11 @@ export default function App() {
     page === 7
       ? resolve(s.queue)
       : page === 4
-        ? resolve(s.history)
+        ? isGuestPublic
+          ? []
+          : resolve(s.history)
         : page === 3
-          ? list
+          ? list && !isGuestPublic
             ? resolve(s.lists[list] || [])
             : []
           : page === 1
@@ -3006,34 +3075,64 @@ export default function App() {
       subtitle: string;
       items: Track[];
     }[] = [];
-    const likedList = resolve(prefs.likes).filter(allowed);
-    if (likedList.length >= 2) {
-      out.push({
-        id: "mix:liked",
-        title: "Liked Mix",
-        subtitle:
-          likedList
-            .slice(0, 3)
-            .map((x) => x.artist)
-            .filter(Boolean)
-            .join(", ") || "Your favorites",
-        items: likedList,
-      });
+    const hashScore = (key: string) => {
+      let h = 2166136261;
+      for (let i = 0; i < key.length; i++) {
+        h ^= key.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return ((h >>> 0) % 10000) / 10000;
+    };
+    const shuffleItems = (arr: Track[], salt: string) =>
+      arr
+        .map((x) => ({ x, k: hashScore(`${sessionSeed}:${salt}:${x.id}`) }))
+        .sort((a, b) => b.k - a.k)
+        .map((e) => e.x);
+
+    const eligibleHome = tracks.filter(
+      (tr) => !isHomeHiddenArtist(tr) && (isGuestPublic || allowed(tr)),
+    );
+    if (!isGuestPublic) {
+      const likedList = resolve(prefs.likes).filter(
+        (tr) => allowed(tr) && !isHomeHiddenArtist(tr),
+      );
+      if (likedList.length >= 2) {
+        out.push({
+          id: "mix:liked",
+          title: "Liked Mix",
+          subtitle:
+            likedList
+              .slice(0, 3)
+              .map((x) => x.artist)
+              .filter(Boolean)
+              .join(", ") || "Your favorites",
+          items: likedList,
+        });
+      }
     }
     const byGenre = new Map<string, Track[]>();
     const byArtist = new Map<string, Track[]>();
-    for (const tr of tracks) {
-      if (!allowed(tr)) continue;
+    for (const tr of eligibleHome) {
       const g = (tr.genre || "").trim();
-      if (g) byGenre.set(g, [...(byGenre.get(g) || []), tr]);
+      if (isCleanGenre(g)) byGenre.set(g, [...(byGenre.get(g) || []), tr]);
       const a = (tr.artist || "").trim();
       if (a && a !== "Unknown artist")
         byArtist.set(a, [...(byArtist.get(a) || []), tr]);
     }
-    for (const [g, listTracks] of Array.from(byGenre.entries())
-      .filter(([, arr]) => arr.length >= 2)
-      .sort((a, b) => b[1].length - a[1].length)
-      .slice(0, 3)) {
+    const genreEntries = Array.from(byGenre.entries()).filter(
+      ([, arr]) => arr.length >= 2,
+    );
+    const rankedGenres = isGuestPublic
+      ? genreEntries.sort(
+          (a, b) =>
+            hashScore(`${sessionSeed}:g:${b[0]}`) -
+            hashScore(`${sessionSeed}:g:${a[0]}`),
+        )
+      : genreEntries.sort((a, b) => b[1].length - a[1].length);
+    for (const [g, rawList] of rankedGenres.slice(0, 3)) {
+      const listTracks = isGuestPublic
+        ? shuffleItems(rawList, `genre:${g}`)
+        : rawList;
       out.push({
         id: "mix:genre:" + g,
         title: `${g} Mix`,
@@ -3045,38 +3144,63 @@ export default function App() {
         items: listTracks,
       });
     }
-    for (const [artName, listTracks] of Array.from(byArtist.entries())
-      .filter(([, arr]) => arr.length >= 2)
-      .sort((a, b) => b[1].length - a[1].length)
-      .slice(0, 3)) {
+    const artistEntries = Array.from(byArtist.entries()).filter(
+      ([, arr]) => arr.length >= 2,
+    );
+    const rankedArtists = isGuestPublic
+      ? artistEntries.sort(
+          (a, b) =>
+            hashScore(`${sessionSeed}:a:${b[0]}`) -
+            hashScore(`${sessionSeed}:a:${a[0]}`),
+        )
+      : artistEntries.sort((a, b) => b[1].length - a[1].length);
+    for (const [artName, rawList] of rankedArtists.slice(0, 3)) {
+      const listTracks = isGuestPublic
+        ? shuffleItems(rawList, `artist:${artName}`)
+        : rawList;
       out.push({
         id: "mix:artist:" + artName,
         title: `${artName} Radio`,
-        subtitle: `${listTracks.length} songs in your library`,
+        subtitle: `${listTracks.length} songs`,
         items: listTracks,
       });
     }
-    const forgotten = tracks.filter(
-      (x) => allowed(x) && !s.history.slice(0, 12).includes(x.id),
-    );
-    if (forgotten.length >= 3) {
+    const discoverPool = isGuestPublic
+      ? shuffleItems(eligibleHome, "discover")
+      : eligibleHome.filter((x) => !s.history.slice(0, 12).includes(x.id));
+    if (discoverPool.length >= 3) {
       out.push({
         id: "mix:discover",
         title: "Discover Mix",
-        subtitle: "Less-played gems from your library",
-        items: forgotten.slice(0, 15),
+        subtitle: isGuestPublic
+          ? "Random picks from the library"
+          : "Less-played gems from your library",
+        items: discoverPool.slice(0, 15),
       });
     }
-    return out;
-  }, [tracks, prefs.likes, prefs.dislikes, prefs.avoid, s.history]);
+    return isGuestPublic
+      ? out
+          .map((m) => ({ m, k: hashScore(`${sessionSeed}:mix:${m.id}`) }))
+          .sort((a, b) => b.k - a.k)
+          .map((e) => e.m)
+      : out;
+  }, [
+    tracks,
+    isGuestPublic,
+    sessionSeed,
+    prefs.likes,
+    prefs.dislikes,
+    prefs.avoid,
+    s.history,
+  ]);
 
-  // Auto-create:
+  // Auto-create (signed-in owner only — never in guest preview mode):
   // 1) Monthly top-25 mix on the 1st of each month (deletes the previous auto-monthly mix).
-  // 2) Permanent yearly top-25 mix in December (never auto-deleted or manually deletable).
+  // 2) Permanent yearly top-50 mix in December (never auto-deleted or manually deletable).
   // 3) Real playlists for every "Mixes for you" card (unless dismissed by the user).
   useEffect(() => {
     if (!ready || !tracks.length) return;
-    if (cloud && (!sessionVerified || !cloudStateReady.current)) return;
+    if (!cloud || !sessionVerified || !cloudStateReady.current) return;
 
     const allowedTracks = tracks.filter(allowed);
     if (!allowedTracks.length) return;
@@ -3210,6 +3334,12 @@ export default function App() {
 
   const homeMixes = useMemo(() => {
     if (tracks.length < 4) return [];
+    if (isGuestPublic) {
+      return autoMixCandidates.slice(0, 12).map((mix) => ({
+        ...mix,
+        playlistName: undefined,
+      }));
+    }
     const out: {
       id: string;
       title: string;
@@ -3227,7 +3357,9 @@ export default function App() {
       return rank(a) - rank(b);
     });
     for (const name of allPlaylistNames) {
-      const items = resolve(s.lists[name] || []);
+      const items = resolve(s.lists[name] || []).filter(
+        (tr) => !isHomeHiddenArtist(tr),
+      );
       if (items.length) {
         seenTitles.add(name);
         out.push({
@@ -3256,6 +3388,7 @@ export default function App() {
     return out.slice(0, 12);
   }, [
     tracks,
+    isGuestPublic,
     s.lists,
     autoMixCandidates,
     prefs.yearlyMixes,
@@ -3897,7 +4030,7 @@ export default function App() {
         onPlay={() => {
           A(true);
           setBuffering(false);
-          if (s.id) {
+          if (s.id && (cloud || cloudTracks.length === 0)) {
             patch({
               history: [s.id, ...s.history.filter((v) => v !== s.id)].slice(
                 0,
@@ -4066,14 +4199,16 @@ export default function App() {
               {cloud ? "Upload music" : "Add music"}
             </span>
           </button>
-          <button
-            className="ytm-icon-btn ytm-hide-mobile"
-            aria-label="Recently Played"
-            title="Recently Played"
-            onClick={() => go(4)}
-          >
-            <History />
-          </button>
+          {!isGuestPublic && (
+            <button
+              className="ytm-icon-btn ytm-hide-mobile"
+              aria-label="Recently Played"
+              title="Recently Played"
+              onClick={() => go(4)}
+            >
+              <History />
+            </button>
+          )}
           <button
             className="ytm-avatar-btn" style={{position:"relative",borderRadius:"50%",overflow:"hidden"}}
             aria-label="Open Settings"
@@ -4116,63 +4251,74 @@ export default function App() {
         </div>
 
         <div className="ytm-nav-group">
-          {icons.map((Icon, i) => (
-            <button
-              key={i}
-              className={page === i ? "active" : ""}
-              title={pages[i]}
-              onClick={() => go(i)}
-            >
-              <Icon />
-              <span>{pages[i]}</span>
-            </button>
-          ))}
+          {icons.map((Icon, i) => {
+            if (isGuestPublic && (i === 3 || i === 4 || i === 5)) return null;
+            return (
+              <button
+                key={i}
+                className={page === i ? "active" : ""}
+                title={pages[i]}
+                onClick={() => go(i)}
+              >
+                <Icon />
+                <span>{pages[i]}</span>
+              </button>
+            );
+          })}
         </div>
 
         <div className="ytm-sidebar-playlists">
-          <button
-            className="ytm-new-playlist-btn"
-            onClick={() => {
-              N(false);
-              setModal({ type: "createPlaylist", name: "", error: "" });
-            }}
-          >
-            <Plus /> New playlist
-          </button>
-
-          {playlistNames.map((k) => {
-            const count = resolve(s.lists[k] || []).length;
-            const selected = page === 3 && list === k;
-            return (
-              <div
-                key={k}
-                className={"ytm-side-pl-row " + (selected ? "on" : "")}
+          {isGuestPublic ? (
+            <small className="ytm-side-status" style={{ padding: "8px 12px" }}>
+              Sign in under Settings for private playlists & history.
+            </small>
+          ) : (
+            <>
+              <button
+                className="ytm-new-playlist-btn"
+                onClick={() => {
+                  N(false);
+                  setModal({ type: "createPlaylist", name: "", error: "" });
+                }}
               >
-                <button
-                  className="ytm-side-pl-btn"
-                  onClick={() => go(3, true, k)}
-                >
-                  <span className="ytm-side-pl-name">{k}</span>
-                  <small>
-                    Playlist · {count} {count === 1 ? "song" : "songs"}
-                  </small>
-                </button>
-                {count > 0 && (
-                  <button
-                    className="ytm-side-pl-play"
-                    title={"Play " + k}
-                    aria-label={"Play playlist " + k}
-                    onClick={() => {
-                      const plRows = resolve(s.lists[k] || []);
-                      if (plRows.length) play(plRows[0], plRows);
-                    }}
+                <Plus /> New playlist
+              </button>
+
+              {playlistNames.map((k) => {
+                const count = resolve(s.lists[k] || []).length;
+                const selected = page === 3 && list === k;
+                return (
+                  <div
+                    key={k}
+                    className={"ytm-side-pl-row " + (selected ? "on" : "")}
                   >
-                    <Play fill="currentColor" />
-                  </button>
-                )}
-              </div>
-            );
-          })}
+                    <button
+                      className="ytm-side-pl-btn"
+                      onClick={() => go(3, true, k)}
+                    >
+                      <span className="ytm-side-pl-name">{k}</span>
+                      <small>
+                        Playlist · {count} {count === 1 ? "song" : "songs"}
+                      </small>
+                    </button>
+                    {count > 0 && (
+                      <button
+                        className="ytm-side-pl-play"
+                        title={"Play " + k}
+                        aria-label={"Play playlist " + k}
+                        onClick={() => {
+                          const plRows = resolve(s.lists[k] || []);
+                          if (plRows.length) play(plRows[0], plRows);
+                        }}
+                      >
+                        <Play fill="currentColor" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </>
+          )}
         </div>
 
         <small className="ytm-side-status">
@@ -4210,7 +4356,10 @@ export default function App() {
           <>
             {tracks.length > 0 && (
               <div className="ytm-chips-row">
-                {["All", "Recently played", ...topGenres].map((label) => (
+                {(isGuestPublic
+                  ? ["All", ...topGenres]
+                  : ["All", "Recently played", ...topGenres]
+                ).map((label) => (
                   <button
                     key={label}
                     className={"ytm-chip " + (chip === label ? "on" : "")}
@@ -4597,8 +4746,12 @@ export default function App() {
               <button className="on" onClick={() => go(2)}>
                 LIBRARY
               </button>
-              <button onClick={() => go(3)}>PLAYLISTS</button>
-              <button onClick={() => go(4)}>HISTORY</button>
+              {!isGuestPublic && (
+                <>
+                  <button onClick={() => go(3)}>PLAYLISTS</button>
+                  <button onClick={() => go(4)}>HISTORY</button>
+                </>
+              )}
             </div>
             <div className="ytm-lib-controls">
               <button
@@ -4628,7 +4781,7 @@ export default function App() {
           </div>
         )}
 
-        {page === 3 && (
+        {page === 3 && !isGuestPublic && (
           <>
             {!list && (
               <div className="playlist-bar">
@@ -5651,7 +5804,7 @@ export default function App() {
                           <div className="row-actions">
                             {page === 7 || page === 3 ? (
                               <>
-                                {page === 3 && (
+                                {page === 3 && !isGuestPublic && (
                                   <button
                                     title="Play next"
                                     aria-label={
@@ -5747,7 +5900,7 @@ export default function App() {
             {page === 0 && chip === "All" && homeMixes.length > 0 && (
               <section className="ytm-home-mixes">
                 <div className="ytm-shelf-head">
-                  <h2>Mixes for you</h2>
+                  <h2>{isGuestPublic ? "Explore mixes" : "Mixes for you"}</h2>
                   <div className="ytm-shelf-actions">
                     <button className="ytm-link-btn" onClick={() => go(3)}>
                       All playlists <ChevronRight />

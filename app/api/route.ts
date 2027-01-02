@@ -48,6 +48,8 @@ function isAllowedArtworkUrl(raw: string): boolean {
       h === "mzstatic.com" ||
       h.endsWith(".dzcdn.net") ||
       h === "dzcdn.net" ||
+      h.endsWith(".saavncdn.com") ||
+      h === "saavncdn.com" ||
       h === "i.scdn.co" ||
       h === "coverartarchive.org"
     );

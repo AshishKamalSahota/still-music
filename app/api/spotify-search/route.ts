@@ -79,7 +79,12 @@ export async function GET(request: Request) {
     });
 
     return Response.json(items, {
-      headers: { "Cache-Control": "no-store" },
+      headers: {
+        "Cache-Control":
+          items.length > 0
+            ? "public, max-age=60, s-maxage=300, stale-while-revalidate=600"
+            : "no-store",
+      },
     });
   } catch {
     return Response.json({ error: "Search unavailable" }, { status: 503 });

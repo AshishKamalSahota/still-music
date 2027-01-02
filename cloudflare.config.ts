@@ -29,7 +29,16 @@ export default defineConfig({
     assets: {
       htmlHandling: "none",
       notFoundHandling: "none",
-      runWorkerFirst: ["/*", "!/_next/static/*", "!/*/_next/static/*"],
+      runWorkerFirst: [
+        "/*",
+        "!/_next/static/*",
+        "!/*/_next/static/*",
+        "!/dusk.jpg",
+        "!/192.png",
+        "!/512.png",
+        "!/manifest.webmanifest",
+        "!/sw.js",
+      ],
     },
     env: {
       ASSETS: bindings.assets(),

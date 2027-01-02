@@ -360,7 +360,10 @@ async function handle(r: Request) {
       }
     }
   }
-  if (p.has("session") || (post && p.has("login"))) return Response.json(ok);
+  if (p.has("session") || (post && p.has("login")))
+    return Response.json(ok, {
+      headers: { "Cache-Control": "private, no-store" },
+    });
   const db = ok
     ? createClient(env.SUPABASE_URL, env.SUPABASE_PUBLISHABLE_KEY, {
         accessToken: async () => token!,

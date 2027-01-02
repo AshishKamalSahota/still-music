@@ -11,7 +11,7 @@ const types: Record<string, string> = {
   wav: "audio/wav",
   flac: "audio/flac",
 };
-const limit = 150 * 1024 * 1024;
+const limit = 100 * 1024 * 1024;
 export async function upload(r: Request, db: SupabaseClient) {
   const folder = process.env.DRIVE_FOLDER_ID;
   if (
@@ -24,14 +24,14 @@ export async function upload(r: Request, db: SupabaseClient) {
     });
   const size = Number(r.headers.get("content-length") || 0);
   if (size > limit)
-    return new Response("Choose a file up to 150 MB.", { status: 413 });
+    return new Response("Choose a file up to 100 MB.", { status: 413 });
   const name = decodeURIComponent(r.headers.get("x-file-name") || "");
   const ext = name.split(".").pop()?.toLowerCase() || "";
   if (!Object.hasOwn(types, ext) || /[\\/\x00-\x1f]/.test(name))
     return new Response("Unsupported filename", { status: 400 });
   const bytes = Buffer.from(await r.arrayBuffer());
   if (!bytes.byteLength || bytes.byteLength > limit)
-    return new Response("Choose a file up to 150 MB.", { status: 413 });
+    return new Response("Choose a file up to 100 MB.", { status: 413 });
   let parsedMeta: Awaited<ReturnType<typeof parseBuffer>>;
   try {
     parsedMeta = await parseBuffer(bytes, { mimeType: types[ext] });

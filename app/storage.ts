@@ -1,74 +1,64 @@
-import { OAuth2Client } from "google-auth-library";
 interface StorageAdapter {
   read(id: string, range: string | null): Promise<Response>;
 }
-const env = process.env;
-export const oauth = new OAuth2Client(
-  env.GOOGLE_CLIENT_ID,
-  env.GOOGLE_CLIENT_SECRET,
-);
-oauth.setCredentials({ refresh_token: env.GOOGLE_REFRESH_TOKEN });
+
+let cachedToken = "";
+let cachedTokenExp = 0;
+let tokenInflight: Promise<{ token?: string | null }> | null = null;
+
+async function fetchGoogleAccessToken(): Promise<{ token?: string | null }> {
+  if (cachedToken && cachedTokenExp > Date.now()) {
+    return { token: cachedToken };
+  }
+  if (tokenInflight) return tokenInflight;
+  tokenInflight = (async () => {
+    const clientId = process.env.GOOGLE_CLIENT_ID;
+    const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+    const refreshToken = process.env.GOOGLE_REFRESH_TOKEN;
+    if (!clientId || !clientSecret || !refreshToken) {
+      throw Error("Missing Google Drive OAuth credentials");
+    }
+    const res = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: clientId,
+        client_secret: clientSecret,
+        refresh_token: refreshToken,
+        grant_type: "refresh_token",
+      }),
+      cache: "no-store",
+    });
+    if (!res.ok) throw Error("Google token refresh failed");
+    const data = (await res.json()) as {
+      access_token?: string;
+      expires_in?: number;
+    };
+    if (!data.access_token) throw Error("No access token");
+    const ttlMs = Math.max(60, Number(data.expires_in || 3600) - 60) * 1000;
+    cachedToken = data.access_token;
+    cachedTokenExp = Date.now() + ttlMs;
+    return { token: cachedToken };
+  })().finally(() => {
+    tokenInflight = null;
+  });
+  return tokenInflight;
+}
+
+// Lightweight Web-standard OAuth helper (replaces heavy google-auth-library on Workers).
+export const oauth = {
+  getAccessToken: fetchGoogleAccessToken,
+};
+
 export function adapter(
   authorize: () => Promise<{ token?: string | null | undefined }>,
 ): StorageAdapter {
-  // Keep small complete downloads in this server process across page reloads.
-  const recent = new Map<
-    string,
-    { bytes: ArrayBuffer; type: string; until: number }
-  >();
   return {
     async read(id, range) {
-      if (env.DRIVE_PLAYBACK !== "true")
+      if (process.env.DRIVE_PLAYBACK !== "true")
         return new Response("Playback disabled", { status: 403 });
       if (range && !/^bytes=\d*-\d*$/.test(range))
         return new Response(null, { status: 416 });
-      const hit = recent.get(id);
-      if (hit && hit.until <= Date.now()) {
-        recent.delete(id);
-      } else if (hit) {
-        const total = hit.bytes.byteLength;
-        if (!range) {
-          return new Response(hit.bytes.slice(0), {
-            status: 200,
-            headers: {
-              "Content-Type": hit.type,
-              "Content-Length": String(total),
-              "Accept-Ranges": "bytes",
-              "Cache-Control": "private, no-store",
-              "X-Content-Type-Options": "nosniff",
-              "Content-Security-Policy": "default-src 'none'; sandbox",
-            },
-          });
-        }
-        const m = /^bytes=(\d*)-(\d*)$/.exec(range);
-        if (m) {
-          let start = m[1] ? Number(m[1]) : 0;
-          let end = m[2] ? Number(m[2]) : total - 1;
-          if (!m[1] && m[2]) {
-            // Suffix range: bytes=-N
-            const suffix = Number(m[2]);
-            start = Math.max(0, total - suffix);
-            end = total - 1;
-          }
-          if (start >= 0 && start < total && end >= start) {
-            end = Math.min(end, total - 1);
-            const slice = hit.bytes.slice(start, end + 1);
-            return new Response(slice, {
-              status: 206,
-              headers: {
-                "Content-Type": hit.type,
-                "Content-Length": String(slice.byteLength),
-                "Accept-Ranges": "bytes",
-                "Content-Range": `bytes ${start}-${end}/${total}`,
-                "Cache-Control": "private, no-store",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "default-src 'none'; sandbox",
-              },
-            });
-          }
-          return new Response(null, { status: 416 });
-        }
-      }
       const { token } = await authorize();
       if (!token) throw Error("No access token");
       const r = await fetch(
@@ -92,32 +82,7 @@ export function adapter(
       });
       for (const key of ["content-type", "content-length", "content-range"])
         if (r.headers.has(key)) headers.set(key, r.headers.get(key)!);
-      const size = Number(headers.get("content-length"));
-      const contentRange = headers.get("content-range");
-      const isComplete =
-        size > 0 &&
-        size <= 12 * 1024 * 1024 &&
-        (!contentRange || contentRange === `bytes 0-${size - 1}/${size}`);
-      if (isComplete && r.body) {
-        // Stream to the browser immediately while filling the server cache in parallel.
-        const [clientStream, cacheStream] = r.body.tee();
-        const type = headers.get("content-type") || "application/octet-stream";
-        void new Response(cacheStream)
-          .arrayBuffer()
-          .then((bytes) => {
-            if (bytes.byteLength === size) {
-              recent.delete(id);
-              if (recent.size >= 8) recent.delete(recent.keys().next().value!);
-              recent.set(id, {
-                bytes,
-                type,
-                until: Date.now() + 300000,
-              });
-            }
-          })
-          .catch(() => {});
-        return new Response(clientStream, { status: r.status, headers });
-      }
+      // Stream straight through without buffering up to 96 MB in Worker memory.
       return new Response(r.body, { status: r.status, headers });
     },
   };

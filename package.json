@@ -7,7 +7,11 @@
     "test": "node test.mjs",
     "dev": "next dev --webpack",
     "build": "next build --webpack",
-    "start": "next start"
+    "start": "next start",
+    "dev:vinext": "vite dev --port 3001",
+    "build:vinext": "vite build",
+    "start:vinext": "vite preview",
+    "deploy:vinext": "vinext-cloudflare deploy"
   },
   "keywords": [],
   "author": "",
@@ -21,6 +25,7 @@
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
+    "@vinext/cloudflare": "^1.5.1",
     "google-auth-library": "^11.4.1",
     "idb-keyval": "^6.3.0",
     "lucide-react": "^1.94.0",
@@ -28,10 +33,17 @@
     "next": "^16.5.3",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "react-server-dom-webpack": "^19.3.1",
     "tailwindcss": "^4.3.5",
-    "typescript": "^7.1.2"
+    "typescript": "^7.1.2",
+    "vinext": "^1.4.9"
   },
   "devDependencies": {
-    "prettier": "^3.10.3"
+    "@cloudflare/vite-plugin": "^2.2.3",
+    "@vitejs/plugin-react": "^6.4.0",
+    "@vitejs/plugin-rsc": "^0.5.41",
+    "cf": "^1.4.0",
+    "prettier": "^3.10.3",
+    "vite": "^8.4.6"
   }
 }

@@ -454,6 +454,8 @@ export default function App() {
     } | null>(null),
     resume = useRef(false),
     pendingSeek = useRef<number | null>(null),
+  guestPlayedRef = useRef<Set<string>>(new Set()),
+  GUEST_SONG_LIMIT = 2,
     restoredPos = useRef(0),
     lastVol = useRef(0.8),
     prevPage = useRef(0),
@@ -902,6 +904,8 @@ export default function App() {
         signedIn: boolean;
         tracks: Track[];
         userState?: CloudUserState | null;
+        guestPlayedIds?: string[];
+        guestLimit?: number;
       }>;
       const [idbKeys, cachedCloud] = await Promise.all([
         keys(),
@@ -980,7 +984,16 @@ export default function App() {
         if (loadedState.volume > 0) lastVol.current = loadedState.volume;
         restoredPos.current = Number(localStorage.getItem(posKey(false)) || 0);
         C(false);
-        setCloudTracks([]);
+        const publicRows = [...(initRes.tracks || [])];
+        if (publicRows.length === 500) {
+          for (let offset = 500; ; offset += 500) {
+            const batch: Track[] = await api("tracks=" + offset + "&limit=500");
+            publicRows.push(...batch);
+            if (batch.length < 500) break;
+          }
+        }
+        guestPlayedRef.current = new Set(initRes.guestPlayedIds || []);
+        setCloudTracks(publicRows);
         setSessionVerified(false);
         S(loadedState);
       }
@@ -1142,7 +1155,18 @@ export default function App() {
         a.play().catch((err) => {
           if (!stopped && err?.name !== "AbortError") {
             setBuffering(false);
-            M("Cannot play this file. Check format or Drive access.");
+            if (
+              !cloud &&
+              !id.startsWith("local:") &&
+              guestPlayedRef.current.size >= GUEST_SONG_LIMIT
+            ) {
+              M(
+                "You've used your 2 free songs. Sign in under Settings to keep listening.",
+              );
+              location.hash = "#settings";
+            } else {
+              M("Cannot play this file. Check format or Drive access.");
+            }
           }
         });
       } else {
@@ -1174,6 +1198,17 @@ export default function App() {
   }, [t?.id, cloud, playTrigger]);
 
   function play(x: Track, rows?: Track[], sourceLabel?: string) {
+    if (!cloud && !x.id.startsWith("local:")) {
+      const played = guestPlayedRef.current;
+      if (!played.has(x.id) && played.size >= GUEST_SONG_LIMIT) {
+        M(
+          "You've used your 2 free songs. Sign in under Settings to keep listening.",
+        );
+        location.hash = "#settings";
+        return;
+      }
+      played.add(x.id);
+    }
     M("");
     if (sourceLabel) setQueueSource(sourceLabel);
     else if (rows && rows.length === 1) setQueueSource("Auto-play mix");

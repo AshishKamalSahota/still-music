@@ -31,6 +31,94 @@ const trackSummaryCols =
   "id,title,artist,album,year,genre,duration,created_at" as const;
 const userStateCols =
   "app_state,prefs,position,queue_source,updated_at" as const;
+const GUEST_COOKIE = "still_guest";
+const GUEST_SONG_LIMIT = 2;
+
+function toBase64Url(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64Url(b64: string): Uint8Array | null {
+  try {
+    const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
+    const bin = atob(b64.replace(/-/g, "+").replace(/_/g, "/") + pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+async function getGuestHmacKey(): Promise<CryptoKey | null> {
+  const secret =
+    env.GUEST_COOKIE_SECRET ||
+    env.N8N_WEBHOOK_SECRET ||
+    env.SUPABASE_PUBLISHABLE_KEY ||
+    "";
+  if (!secret) return null;
+  return crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode("still-guest-v1:" + secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"],
+  );
+}
+
+async function readGuestPlayed(rawCookie?: string): Promise<string[]> {
+  if (!rawCookie) return [];
+  const dot = rawCookie.indexOf(".");
+  if (dot <= 0) return [];
+  const payloadB64 = rawCookie.slice(0, dot);
+  const sigB64 = rawCookie.slice(dot + 1);
+  const key = await getGuestHmacKey();
+  if (!key) return [];
+  const sigBytes = fromBase64Url(sigB64);
+  if (!sigBytes) return [];
+  const valid = await crypto.subtle.verify(
+    "HMAC",
+    key,
+    new Uint8Array(sigBytes).buffer,
+    new TextEncoder().encode(payloadB64),
+  );
+  if (!valid) return [];
+  const payloadBytes = fromBase64Url(payloadB64);
+  if (!payloadBytes) return [];
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(payloadBytes));
+    if (!Array.isArray(parsed)) return [];
+    return Array.from(
+      new Set(
+        parsed
+          .map((x) => String(x || ""))
+          .filter((x) => x.length > 0 && x.length <= 128),
+      ),
+    ).slice(0, GUEST_SONG_LIMIT);
+  } catch {
+    return [];
+  }
+}
+
+async function signGuestPlayed(ids: string[]): Promise<string | null> {
+  const key = await getGuestHmacKey();
+  if (!key) return null;
+  const clean = Array.from(new Set(ids.filter(Boolean))).slice(
+    0,
+    GUEST_SONG_LIMIT,
+  );
+  const payloadB64 = toBase64Url(
+    new TextEncoder().encode(JSON.stringify(clean)),
+  );
+  const sigBuf = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(payloadB64),
+  );
+  return `${payloadB64}.${toBase64Url(new Uint8Array(sigBuf))}`;
+}
 
 function stripLocalIds(list: unknown): string[] {
   if (!Array.isArray(list)) return [];
@@ -369,10 +457,34 @@ async function handle(r: Request) {
         accessToken: async () => token!,
       })
     : null;
+  const publicDb =
+    db || getAuthClient(env.SUPABASE_URL, env.SUPABASE_PUBLISHABLE_KEY);
+  const guestPlayed = !ok
+    ? await readGuestPlayed(jar.get(GUEST_COOKIE)?.value)
+    : [];
   if (p.has("init")) {
     if (!ok || !db) {
+      const [tracksRes, directArtMap] = await Promise.all([
+        publicDb
+          .from("tracks")
+          .select(trackSummaryCols)
+          .order("created_at", { ascending: false })
+          .order("id")
+          .range(0, 499),
+        loadDirectArtMap(publicDb),
+      ]);
+      const rows = !tracksRes.error && tracksRes.data ? tracksRes.data : [];
+      rememberTrackIds(rows.map((x) => String(x.id)));
       return Response.json(
-        { signedIn: false, tracks: [], userState: null },
+        {
+          signedIn: false,
+          tracks: rows.map((row) =>
+            toTrackSummary(row as Record<string, unknown>, directArtMap),
+          ),
+          userState: null,
+          guestPlayedIds: guestPlayed,
+          guestLimit: GUEST_SONG_LIMIT,
+        },
         { headers: { "Cache-Control": "private, no-store" } },
       );
     }
@@ -404,7 +516,13 @@ async function handle(r: Request) {
       { headers: { "Cache-Control": "private, no-store" } },
     );
   }
-  if (!ok || !db) return fail("Sign in under Settings", 401);
+  const isPublicRead =
+    !post &&
+    (p.has("art") ||
+      p.has("audio") ||
+      (p.has("tracks") && !p.has("requests")));
+  if ((!ok || !db) && !isPublicRead) return fail("Sign in under Settings", 401);
+  const readDb = db || publicDb;
   if (!post && p.has("avatar")) {
     const { data, error } = await db
       .from("account_photo")
@@ -530,7 +648,7 @@ async function handle(r: Request) {
     if (cached && cached.exp > Date.now()) {
       art = cached.art;
     } else {
-      const { data } = await db
+      const { data } = await readDb
         .from("tracks")
         .select("art")
         .eq("id", id)
@@ -582,7 +700,7 @@ async function handle(r: Request) {
     const id = p.get("audio")!;
     const expires = knownTracks.get(id) || 0;
     if (expires <= Date.now()) {
-      const { data } = await db
+      const { data } = await readDb
         .from("tracks")
         .select("id")
         .eq("id", id)
@@ -590,11 +708,41 @@ async function handle(r: Request) {
       if (!data) return fail("Unknown track", 404);
       knownTracks.set(id, Date.now() + 300_000);
     }
-    return drive.read(id, r.headers.get("range"), (task) => {
+    let nextGuestCookie: string | null = null;
+    if (!ok) {
+      if (!guestPlayed.includes(id)) {
+        if (guestPlayed.length >= GUEST_SONG_LIMIT) {
+          return fail(
+            "Free preview limit reached (2 songs). Sign in to keep listening.",
+            402,
+          );
+        }
+        nextGuestCookie = await signGuestPlayed([...guestPlayed, id]);
+      }
+    }
+    const audioRes = await drive.read(id, r.headers.get("range"), (task) => {
       after(async () => {
         await task;
       });
     });
+    if (nextGuestCookie) {
+      const h = new Headers(audioRes.headers);
+      const attrs = [
+        `${GUEST_COOKIE}=${nextGuestCookie}`,
+        "Path=/api",
+        "HttpOnly",
+        "SameSite=Lax",
+        "Max-Age=2592000",
+      ];
+      if (u.protocol === "https:") attrs.push("Secure");
+      h.append("Set-Cookie", attrs.join("; "));
+      return new Response(audioRes.body, {
+        status: audioRes.status,
+        statusText: audioRes.statusText,
+        headers: h,
+      });
+    }
+    return audioRes;
   }
   if (p.has("search")) {
     const query = (p.get("search") || "").trim().slice(0, 160);
@@ -672,13 +820,13 @@ async function handle(r: Request) {
         });
   }
   const [{ data, error }, directArtMap] = await Promise.all([
-    db
+    readDb
       .from("tracks")
       .select(trackSummaryCols)
       .order("created_at", { ascending: false })
       .order("id")
       .range(offset, offset + pageSize - 1),
-    loadDirectArtMap(db),
+    loadDirectArtMap(readDb),
   ]);
   if (error) return fail("Library unavailable", 503);
   const rows = data || [];

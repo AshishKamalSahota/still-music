@@ -590,7 +590,11 @@ async function handle(r: Request) {
       if (!data) return fail("Unknown track", 404);
       knownTracks.set(id, Date.now() + 300_000);
     }
-    return drive.read(id, r.headers.get("range"));
+    return drive.read(id, r.headers.get("range"), (task) => {
+      after(async () => {
+        await task;
+      });
+    });
   }
   if (p.has("search")) {
     const query = (p.get("search") || "").trim().slice(0, 160);

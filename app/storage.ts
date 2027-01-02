@@ -1,5 +1,9 @@
 interface StorageAdapter {
-  read(id: string, range: string | null): Promise<Response>;
+  read(
+    id: string,
+    range: string | null,
+    scheduleBg?: (task: Promise<unknown>) => void,
+  ): Promise<Response>;
 }
 
 interface R2RangeSpec {
@@ -21,7 +25,15 @@ interface R2BucketLike {
     key: string,
     options?: { range?: R2RangeSpec },
   ): Promise<R2ObjectLike | null>;
+  put(
+    key: string,
+    value: ReadableStream<Uint8Array> | ArrayBuffer | Uint8Array,
+    options?: { httpMetadata?: { contentType?: string } },
+  ): Promise<unknown>;
 }
+
+const copyingToR2 = new Set<string>();
+const maxAutoCacheBytes = 50 * 1024 * 1024;
 
 let cachedR2: Promise<R2BucketLike | null> | null = null;
 function getR2AudioBucket(): Promise<R2BucketLike | null> {
@@ -186,7 +198,7 @@ export function adapter(
   authorize: () => Promise<{ token?: string | null | undefined }>,
 ): StorageAdapter {
   return {
-    async read(id, range) {
+    async read(id, range, scheduleBg) {
       if (process.env.DRIVE_PLAYBACK !== "true")
         return new Response("Playback disabled", { status: 403 });
       if (range && !/^bytes=\d*-\d*$/.test(range))
@@ -206,18 +218,17 @@ export function adapter(
       // Fallback: Google Drive (for any track not yet copied into R2).
       const { token } = await authorize();
       if (!token) throw Error("No access token");
-      const r = await fetch(
+      const driveUrl =
         "https://www.googleapis.com/drive/v3/files/" +
-          encodeURIComponent(id) +
-          "?alt=media",
-        {
-          headers: {
-            Authorization: "Bearer " + token,
-            ...(range ? { Range: range } : {}),
-          },
-          cache: "no-store",
+        encodeURIComponent(id) +
+        "?alt=media";
+      const r = await fetch(driveUrl, {
+        headers: {
+          Authorization: "Bearer " + token,
+          ...(range ? { Range: range } : {}),
         },
-      );
+        cache: "no-store",
+      });
       if (!r.ok) return new Response(null, { status: r.status });
       const headers = new Headers({
         "Accept-Ranges": "bytes",
@@ -228,6 +239,55 @@ export function adapter(
       });
       for (const key of ["content-type", "content-length", "content-range"])
         if (r.headers.has(key)) headers.set(key, r.headers.get(key)!);
+
+      // Auto-cache into R2 in the background on first play so every future play streams from R2.
+      const shouldAutoCache =
+        !!bucket &&
+        !!scheduleBg &&
+        typeof bucket.put === "function" &&
+        !copyingToR2.has(id) &&
+        (!range || /^bytes=0-/.test(range));
+      if (shouldAutoCache) {
+        copyingToR2.add(id);
+        const contentType = headers.get("content-type") || "audio/mpeg";
+        const contentLength = Number(headers.get("content-length") || 0);
+        const isFullResponse =
+          r.status === 200 &&
+          !!r.body &&
+          contentLength > 0 &&
+          contentLength <= maxAutoCacheBytes;
+        if (isFullResponse && r.body) {
+          const [clientStream, r2Stream] = r.body.tee();
+          const task = bucket
+            .put(id, r2Stream, { httpMetadata: { contentType } })
+            .catch(() => {})
+            .finally(() => {
+              copyingToR2.delete(id);
+            });
+          scheduleBg(task);
+          return new Response(clientStream, { status: r.status, headers });
+        }
+        const task = (async () => {
+          const full = await fetch(driveUrl, {
+            headers: { Authorization: "Bearer " + token },
+            cache: "no-store",
+          });
+          if (!full.ok || !full.body) return;
+          const fullSize = Number(full.headers.get("content-length") || 0);
+          if (fullSize > maxAutoCacheBytes) return;
+          await bucket.put(id, full.body, {
+            httpMetadata: {
+              contentType: full.headers.get("content-type") || contentType,
+            },
+          });
+        })()
+          .catch(() => {})
+          .finally(() => {
+            copyingToR2.delete(id);
+          });
+        scheduleBg(task);
+      }
+
       // Stream straight through without buffering up to 96 MB in Worker memory.
       return new Response(r.body, { status: r.status, headers });
     },

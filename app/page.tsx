@@ -4390,9 +4390,11 @@ export default function App() {
                     <div className="ytm-shelf-head">
                       <h2>Speed dial</h2>
                       <div className="ytm-shelf-actions">
-                        <button className="pill" onClick={() => go(4)}>
-                          History
-                        </button>
+                        {!isGuestPublic && (
+                          <button className="pill" onClick={() => go(4)}>
+                            History
+                          </button>
+                        )}
                         {speedDialTracks.length > 12 && (
                           <div className="ytm-carousel-arrows ytm-dial-arrows">
                             <button

@@ -2687,20 +2687,28 @@ export default function App() {
           old.map((v) => (v.id === libTrack.id ? updatedRow : v)),
         );
       } else {
-        await api("edit", {
-          id: libTrack.id,
-          title: libTrack.title,
-          artist: libTrack.artist,
-          album: libTrack.album,
-          year: libTrack.year,
-          genre: libTrack.genre,
-          duration: libTrack.duration,
-          art: newArt,
-          clearArt: false,
-        });
+        if (cloud) {
+          await api("edit", {
+            id: libTrack.id,
+            title: libTrack.title,
+            artist: libTrack.artist,
+            album: libTrack.album,
+            year: libTrack.year,
+            genre: libTrack.genre,
+            duration: libTrack.duration,
+            art: newArt,
+            clearArt: false,
+          });
+        } else {
+          await api("update-art", {
+            id: libTrack.id,
+            art: newArt,
+          });
+        }
         setCloudTracks((old) => {
           const next = old.map((v) => (v.id === libTrack.id ? updatedRow : v));
-          set("cloud:tracks", next).catch(() => {});
+          if (cloud) set("cloud:tracks", next).catch(() => {});
+          else set("public:tracks", next).catch(() => {});
           return next;
         });
       }
@@ -2748,6 +2756,27 @@ export default function App() {
       if (res.ok && data?.status === "uploaded") {
         setAddStatus((cur) => ({ ...cur, [id]: "uploaded" }));
         M('Uploaded "' + (x.title || "track") + '" to STILL Music.');
+        // Refresh the visible catalog in the background so the newly added song appears.
+        api("init")
+          .then(async (initRes: { tracks?: Track[] }) => {
+            const rows = [...(initRes.tracks || [])];
+            if (rows.length === 500) {
+              for (let offset = 500; ; offset += 500) {
+                const batch: Track[] = await api(
+                  "tracks=" + offset + "&limit=500",
+                );
+                rows.push(...batch);
+                if (batch.length < 500) break;
+              }
+            }
+            if (rows.length) {
+              setCloudTracks(rows);
+              set(cloud ? "cloud:tracks" : "public:tracks", rows).catch(
+                () => {},
+              );
+            }
+          })
+          .catch(() => {});
       } else if (res.ok && data?.status === "already_exists") {
         setAddStatus((cur) => ({ ...cur, [id]: "exists" }));
         M('"' + (x.title || "Track") + '" is already in your library.');

@@ -1,3 +1,19 @@
+const addBuckets = new Map<string, number[]>();
+
+function allowPublicAdd(ip: string): boolean {
+  const now = Date.now();
+  const windowMs = 10 * 60_000;
+  if (addBuckets.size > 2000) addBuckets.clear();
+  const recent = (addBuckets.get(ip) || []).filter((ts) => now - ts < windowMs);
+  if (recent.length >= 6) {
+    addBuckets.set(ip, recent);
+    return false;
+  }
+  recent.push(now);
+  addBuckets.set(ip, recent);
+  return true;
+}
+
 const result = (body: Record<string, unknown>, status: number) =>
   Response.json(body, {
     status,
@@ -32,6 +48,14 @@ export async function POST(request: Request) {
     return fail("Request origin not allowed", 403);
   if (!request.headers.get("content-type")?.toLowerCase().startsWith("application/json"))
     return fail("JSON required", 415);
+
+  const clientIp =
+    request.headers.get("cf-connecting-ip") ||
+    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    "anon";
+  if (!allowPublicAdd(clientIp)) {
+    return fail("Too many songs added recently. Please wait a few minutes.", 429, true);
+  }
 
   let body: { trackId?: unknown; title?: unknown; artist?: unknown; art?: unknown };
   try {

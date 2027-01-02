@@ -33,6 +33,46 @@ const userStateCols =
   "app_state,prefs,position,queue_source,updated_at" as const;
 const GUEST_COOKIE = "still_guest";
 const GUEST_SONG_LIMIT = 2;
+const artUpdateBuckets = new Map<string, number[]>();
+
+function isAllowedArtworkUrl(raw: string): boolean {
+  if (!raw || raw.length > 500) return false;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+      return false;
+    }
+    const h = parsed.hostname.toLowerCase();
+    return (
+      h.endsWith(".mzstatic.com") ||
+      h === "mzstatic.com" ||
+      h.endsWith(".dzcdn.net") ||
+      h === "dzcdn.net" ||
+      h === "i.scdn.co" ||
+      h === "coverartarchive.org"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function allowRate(
+  buckets: Map<string, number[]>,
+  key: string,
+  maxHits: number,
+  windowMs: number,
+): boolean {
+  const now = Date.now();
+  if (buckets.size > 2000) buckets.clear();
+  const kept = (buckets.get(key) || []).filter((ts) => now - ts < windowMs);
+  if (kept.length >= maxHits) {
+    buckets.set(key, kept);
+    return false;
+  }
+  kept.push(now);
+  buckets.set(key, kept);
+  return true;
+}
 
 function toBase64Url(bytes: Uint8Array): string {
   let s = "";
@@ -515,6 +555,53 @@ async function handle(r: Request) {
       },
       { headers: { "Cache-Control": "private, no-store" } },
     );
+  }
+  if (post && p.has("update-art")) {
+    const id = typeof b.id === "string" ? b.id.trim() : "";
+    const rawArt = typeof b.art === "string" ? b.art.trim() : "";
+    if (!id || id.length > 128 || id.startsWith("local:")) {
+      return fail("Invalid track id", 400);
+    }
+    if (!isAllowedArtworkUrl(rawArt)) {
+      return fail("Use a valid HTTPS artwork URL from Apple/Deezer/Spotify", 400);
+    }
+    if (!ok) {
+      const ip =
+        r.headers.get("cf-connecting-ip") ||
+        r.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+        "anon";
+      if (!allowRate(artUpdateBuckets, ip, 15, 60_000)) {
+        return fail("Too many artwork updates. Please wait a minute.", 429);
+      }
+    }
+    const { data, error } = ok && db
+      ? await db
+          .from("tracks")
+          .update({ art: rawArt, corrected: true })
+          .eq("id", id)
+          .select("id")
+          .maybeSingle()
+      : await publicDb.rpc("update_track_art", {
+          p_id: id,
+          p_art: rawArt,
+        });
+    if (error) {
+      return fail(
+        ok ? "Save failed" : "Public artwork updates require setup.",
+        ok ? 503 : 503,
+      );
+    }
+    if (!ok && data === false) {
+      return fail("Unknown track or invalid artwork", 404);
+    }
+    if (ok && !data) {
+      return fail("Unknown track", 404);
+    }
+    artCache.delete(id);
+    directArtCache.set(id, rawArt);
+    return Response.json(true, {
+      headers: { "Cache-Control": "private, no-store" },
+    });
   }
   const isPublicRead =
     !post &&

@@ -2,6 +2,138 @@ interface StorageAdapter {
   read(id: string, range: string | null): Promise<Response>;
 }
 
+interface R2RangeSpec {
+  offset?: number;
+  length?: number;
+  suffix?: number;
+}
+
+interface R2ObjectLike {
+  body: ReadableStream<Uint8Array>;
+  size: number;
+  etag?: string;
+  httpMetadata?: { contentType?: string };
+  range?: { offset: number; length: number };
+}
+
+interface R2BucketLike {
+  get(
+    key: string,
+    options?: { range?: R2RangeSpec },
+  ): Promise<R2ObjectLike | null>;
+}
+
+let cachedR2: Promise<R2BucketLike | null> | null = null;
+function getR2AudioBucket(): Promise<R2BucketLike | null> {
+  if (!cachedR2) {
+    cachedR2 = import(/* @vite-ignore */ "cloudflare:workers")
+      .then((mod) => {
+        const bucket = (mod as { env?: { AUDIO?: R2BucketLike } })?.env?.AUDIO;
+        return bucket && typeof bucket.get === "function" ? bucket : null;
+      })
+      .catch(() => null);
+  }
+  return cachedR2;
+}
+
+function parseByteRange(
+  range: string,
+): { kind: "suffix"; suffix: number } | { kind: "span"; start: number; end: number | null } | null {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+  if (!m || (!m[1] && !m[2])) return null;
+  if (!m[1]) {
+    const suffix = Number(m[2]);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return null;
+    return { kind: "suffix", suffix };
+  }
+  const start = Number(m[1]);
+  const end = m[2] ? Number(m[2]) : null;
+  if (!Number.isSafeInteger(start) || start < 0) return null;
+  if (end !== null && (!Number.isSafeInteger(end) || end < start)) return null;
+  return { kind: "span", start, end };
+}
+
+async function readFromR2(
+  bucket: R2BucketLike,
+  id: string,
+  range: string | null,
+): Promise<Response | null> {
+  if (!range) {
+    const obj = await bucket.get(id);
+    if (!obj) return null;
+    const headers = new Headers({
+      "Content-Type": obj.httpMetadata?.contentType || "audio/mpeg",
+      "Content-Length": String(obj.size),
+      "Accept-Ranges": "bytes",
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "X-Audio-Source": "r2",
+    });
+    if (obj.etag) headers.set("ETag", `"${obj.etag}"`);
+    return new Response(obj.body, { status: 200, headers });
+  }
+
+  const parsed = parseByteRange(range);
+  if (!parsed) return new Response(null, { status: 416 });
+
+  const r2Range: R2RangeSpec =
+    parsed.kind === "suffix"
+      ? { suffix: parsed.suffix }
+      : parsed.end === null
+        ? { offset: parsed.start }
+        : { offset: parsed.start, length: parsed.end - parsed.start + 1 };
+
+  let obj: R2ObjectLike | null;
+  try {
+    obj = await bucket.get(id, { range: r2Range });
+  } catch {
+    return new Response(null, { status: 416 });
+  }
+  if (!obj) return null;
+
+  const total = obj.size;
+  if (total <= 0) return new Response(null, { status: 416 });
+
+  let start = obj.range ? obj.range.offset : 0;
+  let length = obj.range ? obj.range.length : total;
+  if (!obj.range) {
+    if (parsed.kind === "suffix") {
+      start = Math.max(0, total - parsed.suffix);
+      length = total - start;
+    } else {
+      start = parsed.start;
+      if (start >= total) {
+        return new Response(null, {
+          status: 416,
+          headers: { "Content-Range": `bytes */${total}` },
+        });
+      }
+      const end = parsed.end === null ? total - 1 : Math.min(parsed.end, total - 1);
+      length = end - start + 1;
+    }
+  }
+  if (start < 0 || start >= total || length <= 0) {
+    return new Response(null, {
+      status: 416,
+      headers: { "Content-Range": `bytes */${total}` },
+    });
+  }
+  const end = Math.min(total - 1, start + length - 1);
+  const headers = new Headers({
+    "Content-Type": obj.httpMetadata?.contentType || "audio/mpeg",
+    "Content-Length": String(end - start + 1),
+    "Content-Range": `bytes ${start}-${end}/${total}`,
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "private, no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "X-Audio-Source": "r2",
+  });
+  if (obj.etag) headers.set("ETag", `"${obj.etag}"`);
+  return new Response(obj.body, { status: 206, headers });
+}
+
 let cachedToken = "";
 let cachedTokenExp = 0;
 let tokenInflight: Promise<{ token?: string | null }> | null = null;
@@ -59,6 +191,19 @@ export function adapter(
         return new Response("Playback disabled", { status: 403 });
       if (range && !/^bytes=\d*-\d*$/.test(range))
         return new Response(null, { status: 416 });
+
+      // Primary: Cloudflare R2 binding (zero egress, instant byte-range seeking, no Drive throttles).
+      const bucket = await getR2AudioBucket();
+      if (bucket) {
+        try {
+          const r2Res = await readFromR2(bucket, id, range);
+          if (r2Res) return r2Res;
+        } catch {
+          // Fall back cleanly to Google Drive if R2 read fails transiently.
+        }
+      }
+
+      // Fallback: Google Drive (for any track not yet copied into R2).
       const { token } = await authorize();
       if (!token) throw Error("No access token");
       const r = await fetch(
@@ -79,6 +224,7 @@ export function adapter(
         "Cache-Control": "private, no-store",
         "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": "default-src 'none'; sandbox",
+        "X-Audio-Source": "drive",
       });
       for (const key of ["content-type", "content-length", "content-range"])
         if (r.headers.has(key)) headers.set(key, r.headers.get(key)!);

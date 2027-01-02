@@ -42,6 +42,7 @@ export default defineConfig({
     },
     env: {
       ASSETS: bindings.assets(),
+      AUDIO: bindings.r2({ name: "still-music-audio" }),
     },
   }),
 });

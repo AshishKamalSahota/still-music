@@ -918,10 +918,13 @@ export default function App() {
         guestPlayedIds?: string[];
         guestLimit?: number;
       }>;
-      const [idbKeys, cachedCloud] = await Promise.all([
+      const [idbKeys, cachedCloud, cachedPublic] = await Promise.all([
         keys(),
         optimisticSignedIn
           ? get<Track[]>("cloud:tracks").catch(() => undefined)
+          : Promise.resolve(undefined),
+        !optimisticSignedIn
+          ? get<Track[]>("public:tracks").catch(() => undefined)
           : Promise.resolve(undefined),
       ]);
       const local = await Promise.all(
@@ -942,6 +945,24 @@ export default function App() {
         C(true);
         S(cachedState);
         setCloudTracks(cachedCloud);
+        R(true);
+        optimisticApplied = true;
+      } else if (!optimisticSignedIn && cachedPublic?.length) {
+        const savedPrefs = safeJson<Partial<AppState>>(
+          localStorage.getItem("still:prefs"),
+        );
+        const guestVol =
+          typeof savedPrefs?.volume === "number" &&
+          Number.isFinite(savedPrefs.volume)
+            ? Math.min(1, Math.max(0, savedPrefs.volume))
+            : 0.8;
+        lastVol.current = guestVol || 0.8;
+        restoredPos.current = 0;
+        C(false);
+        setPrefs(emptyPrefs);
+        setDialSnapshot({});
+        S({ ...initial, volume: guestVol });
+        setCloudTracks(cachedPublic);
         R(true);
         optimisticApplied = true;
       }
@@ -1002,6 +1023,9 @@ export default function App() {
         }
         guestPlayedRef.current = new Set(initRes.guestPlayedIds || []);
         setCloudTracks(publicRows);
+        if (publicRows.length > 0) {
+          set("public:tracks", publicRows).catch(() => {});
+        }
         setSessionVerified(false);
         if (publicRows.length > 0) {
           const savedPrefs = safeJson<Partial<AppState>>(
@@ -4372,17 +4396,46 @@ export default function App() {
             )}
 
             {tracks.length === 0 ? (
-              <section className="ytm-empty-hero">
-                <small>STILL &nbsp; / &nbsp; PERSONAL LIBRARY</small>
-                <h2>Your music,{"\n"}your space.</h2>
-                <button
-                  className="pill primary"
-                  onClick={() => input.current?.click()}
-                >
-                  <FolderOpen />
-                  {cloud ? "Upload to Drive" : "Import music"}
-                </button>
-              </section>
+              !ready ? (
+                <div className="ytm-home-skeleton" aria-hidden="true">
+                  <div className="ytm-skel-chips">
+                    <span />
+                    <span />
+                    <span />
+                    <span />
+                  </div>
+                  <div className="ytm-skel-title" />
+                  <div className="ytm-skel-dial">
+                    {Array.from({ length: 12 }).map((_, i) => (
+                      <div key={i} className="ytm-skel-card" />
+                    ))}
+                  </div>
+                  <div className="ytm-skel-title ytm-skel-title-sm" />
+                  <div className="ytm-skel-picks">
+                    {Array.from({ length: 8 }).map((_, i) => (
+                      <div key={i} className="ytm-skel-row">
+                        <div className="ytm-skel-art" />
+                        <div className="ytm-skel-lines">
+                          <span />
+                          <span />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <section className="ytm-empty-hero">
+                  <small>STILL &nbsp; / &nbsp; PERSONAL LIBRARY</small>
+                  <h2>Your music,{"\n"}your space.</h2>
+                  <button
+                    className="pill primary"
+                    onClick={() => input.current?.click()}
+                  >
+                    <FolderOpen />
+                    {cloud ? "Upload to Drive" : "Import music"}
+                  </button>
+                </section>
+              )
             ) : (
               <>
                 {chip === "All" && speedDialTracks.length > 0 && (
@@ -5567,7 +5620,19 @@ export default function App() {
             )}
           </div>
         ) : !ready ? (
-          <p className="ytm-loading-copy">Loading library…</p>
+          page === 0 ? null : (
+            <div className="ytm-list-skeleton" aria-hidden="true">
+              {Array.from({ length: 8 }).map((_, i) => (
+                <div key={i} className="ytm-skel-row">
+                  <div className="ytm-skel-art" />
+                  <div className="ytm-skel-lines">
+                    <span />
+                    <span />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )
         ) : page === 3 ? null : !rows.length ? (
           <article>
             <Music2 />
